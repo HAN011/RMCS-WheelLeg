@@ -3,6 +3,7 @@
 #include <cmath>
 #include <numbers>
 #include <optional>
+#include <stdexcept>
 
 #include <eigen3/Eigen/Geometry>
 #include <rclcpp/node.hpp>
@@ -24,6 +25,7 @@ class WheelLegChassisController
 public:
     WheelLegChassisController()
         : Node{get_component_name(), node::options()} {
+        classical_remote_ = get_parameter_or<bool>("classical_remote", false);
         node::param("vx_max", vx_max_);
         node::param("spin_yaw_rate", spin_yaw_rate_);
         node::param("yaw_stick_rate", yaw_stick_rate_);
@@ -53,7 +55,10 @@ public:
         register_output("/chassis/control_height", control_height_, nominal_height_);
         register_output("/chassis/control_enable", control_enable_, false);
         register_output("/chassis/control_mode", control_mode_, rmcs_msgs::ChassisMode::AUTO);
-        register_output("/chassis/jump/request_count", jump_request_count_, std::size_t{0});
+        if (classical_remote_)
+            register_classical_remote();
+        else
+            register_output("/chassis/jump/request_count", jump_request_count_, std::size_t{0});
         register_output("/chassis/reset_count", reset_count_, std::size_t{0});
     }
 
@@ -61,24 +66,30 @@ public:
         using rmcs_msgs::Switch;
 
         const auto left = *switch_left_, right = *switch_right_;
-        if (left == Switch::UNKNOWN || right == Switch::UNKNOWN
+        const bool invalid_classical_input = classical_remote_
+            && (!left_stick_->allFinite() || !right_->allFinite() || !std::isfinite(*gimbal_yaw_angle_));
+        if (left == Switch::UNKNOWN || right == Switch::UNKNOWN || invalid_classical_input
             || (left == Switch::DOWN && right == Switch::DOWN)) {
             if (!resetting_) {
                 ++*reset_count_;
                 reset_all_controls();
             }
             resetting_ = true;
-            disarm_pending_ = left == Switch::DOWN && right == Switch::DOWN;
+            disarm_pending_ = !invalid_classical_input && left == Switch::DOWN && right == Switch::DOWN;
         } else {
             resetting_ = false;
             update_arming(left, right);
             if (armed_) {
-                update_jump_request(left, right);
+                if (!classical_remote_)
+                    update_jump_request(left, right);
                 update_mode(left, right);
                 update_velocity_command();
-                update_height_command();
+                if (!classical_remote_)
+                    update_height_command();
             }
         }
+        if (classical_remote_)
+            update_classical_remote();
         last_switch_left_ = left;
         last_switch_right_ = right;
         last_keyboard_ = *keyboard_;
@@ -159,7 +170,9 @@ private:
             yaw = following_velocity_controller_.update(
                 std::remainder(*gimbal_yaw_angle_, 2. * std::numbers::pi));
         else if (*control_mode_ == rmcs_msgs::ChassisMode::AUTO)
-            yaw = std::clamp(channel(right_->y()) + keyboard_->a - keyboard_->d, -1., 1.)
+            yaw = std::clamp(
+                      (classical_remote_ ? 0. : channel(right_->y())) + keyboard_->a - keyboard_->d,
+                      -1., 1.)
                 * yaw_stick_rate_;
         control_velocity_->vector =
             Eigen::Vector3d{std::clamp(rotated.x() * vx_max_, -vx_max_, vx_max_), 0., yaw};
@@ -189,11 +202,55 @@ private:
         *control_height_ = std::clamp(height, height_min_, height_max_);
     }
 
+    void register_classical_remote() {
+        node::param("manual_gimbal_yaw_rate_radps", manual_gimbal_yaw_rate_);
+        node::param("leg_length_rate_mps", leg_length_rate_);
+        for (const auto value : {vx_max_, spin_yaw_rate_, yaw_stick_rate_,
+                                manual_gimbal_yaw_rate_, leg_length_rate_}) {
+            if (!std::isfinite(value) || value <= 0.)
+                throw std::invalid_argument("R4 classical remote limits must be finite and positive");
+        }
+        if (!std::isfinite(deadzone_) || deadzone_ < 0. || deadzone_ >= 1.)
+            throw std::invalid_argument("R4 classical remote deadzone must be in [0, 1)");
+
+        register_input("/remote/joystick/left", left_stick_);
+        register_output("/r4_classical/remote/enabled", classical_enabled_, false);
+        register_output("/r4_classical/remote/emergency_stop", emergency_stop_, false);
+        register_output("/r4_classical/remote/forward_mps", classical_forward_, 0.);
+        register_output("/r4_classical/remote/gimbal_yaw_rate_radps", gimbal_yaw_rate_, 0.);
+        register_output("/r4_classical/remote/leg_length_rate_mps", leg_rate_, 0.);
+        register_output("/r4_classical/remote/spin_rate_radps", spin_rate_, 0.);
+        register_output("/r4_classical/remote/climb_request_count", climb_requests_, std::size_t{0});
+    }
+
+    void update_classical_remote() {
+        using rmcs_msgs::ChassisMode;
+
+        if (resetting_ || armed_)
+            *emergency_stop_ = resetting_;
+        *classical_enabled_ = *control_enable_;
+
+        const auto mode = *control_mode_;
+        const bool flat = armed_ && (mode == ChassisMode::AUTO || mode == ChassisMode::STEP_DOWN);
+        const bool spin = armed_ && rmcs_msgs::is_spining(mode);
+        const auto& velocity = control_velocity_->vector;
+        *classical_forward_ = flat ? velocity.x() : 0.;
+        const auto keyboard_yaw = mode == ChassisMode::AUTO ? velocity.z() : 0.;
+        *gimbal_yaw_rate_ = flat
+            ? std::clamp(channel(left_stick_->y()) * manual_gimbal_yaw_rate_ + keyboard_yaw,
+                         -manual_gimbal_yaw_rate_, manual_gimbal_yaw_rate_)
+            : 0.;
+        *leg_rate_ = flat || spin ? -channel(right_->y()) * leg_length_rate_ : 0.;
+        *spin_rate_ = spin ? velocity.z() : 0.;
+        if (flat && keyboard_->b && !last_keyboard_.b)
+            ++*climb_requests_;
+    }
+
     double channel(double value) const {
         return std::abs(value) < deadzone_ ? 0. : std::clamp(value, -1., 1.);
     }
 
-    InputInterface<Eigen::Vector2d> right_;
+    InputInterface<Eigen::Vector2d> right_, left_stick_;
     InputInterface<rmcs_msgs::Switch> switch_right_, switch_left_;
     InputInterface<rmcs_msgs::Keyboard> keyboard_;
     InputInterface<double> rotary_knob_;
@@ -207,9 +264,15 @@ private:
     OutputInterface<rmcs_msgs::ChassisMode> control_mode_;
     OutputInterface<std::size_t> jump_request_count_, reset_count_;
 
+    OutputInterface<bool> classical_enabled_, emergency_stop_;
+    OutputInterface<double> classical_forward_, gimbal_yaw_rate_, leg_rate_, spin_rate_;
+    OutputInterface<std::size_t> climb_requests_;
+
     double vx_max_, spin_yaw_rate_, yaw_stick_rate_, yaw_rate_max_, deadzone_;
     double height_min_, height_max_, nominal_height_, height_rate_;
 
+    double manual_gimbal_yaw_rate_ = 0., leg_length_rate_ = 0.;
+    bool classical_remote_ = false;
     bool armed_ = false, was_armed_ = false, disarm_pending_ = false, resetting_ = false;
     bool spin_forward_ = true;
     int height_preset_ = 0;

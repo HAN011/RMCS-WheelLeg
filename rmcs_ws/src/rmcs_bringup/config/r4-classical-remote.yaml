@@ -1,0 +1,8 @@
+wheel_leg_chassis_controller:
+  ros__parameters:
+    classical_remote: true
+    vx_max: 0.30
+    spin_yaw_rate: 9.42477796076938
+    yaw_stick_rate: 0.35
+    manual_gimbal_yaw_rate_radps: 0.70
+    leg_length_rate_mps: 0.04

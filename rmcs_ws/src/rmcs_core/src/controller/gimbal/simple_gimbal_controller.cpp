@@ -7,6 +7,7 @@
 #include <rclcpp/node.hpp>
 #include <rmcs_description/tf_description.hpp>
 #include <rmcs_executor/component.hpp>
+#include <rmcs_msgs/chassis_mode.hpp>
 #include <rmcs_msgs/mouse.hpp>
 #include <rmcs_msgs/switch.hpp>
 
@@ -45,6 +46,13 @@ public:
         register_output("/gimbal/yaw/control_angle_error", yaw_angle_error_, nan_);
         register_output("/gimbal/pitch/control_angle_error", pitch_angle_error_, nan_);
 
+        classical_remote_ = get_parameter_or<bool>("classical_remote", false);
+        if (classical_remote_) {
+            register_input("/r4_classical/remote/enabled", classical_enabled_);
+            register_input("/chassis/control_mode", chassis_mode_);
+            register_input("/chassis/control_velocity", chassis_velocity_);
+        }
+
         if (has_parameter("yaw_manual_velocity_ff_scale")) {
             yaw_manual_velocity_ff_scale_ =
                 get_parameter("yaw_manual_velocity_ff_scale").as_double();
@@ -55,10 +63,11 @@ public:
                 || !std::isfinite(yaw_manual_velocity_ff_limit_)
                 || yaw_manual_velocity_ff_limit_ <= 0.)
                 throw std::invalid_argument("Invalid manual yaw velocity feedforward");
-            register_input("/predefined/update_rate", update_rate_);
             register_output(
                 "/gimbal/yaw/manual_reference_velocity_ff", yaw_manual_velocity_ff_, 0.);
         }
+        if (classical_remote_ || yaw_manual_velocity_ff_.active())
+            register_input("/predefined/update_rate", update_rate_);
 
         if (has_parameter("yaw_upper_limit"))
             two_axis_gimbal_solver.enable_yaw_limit(
@@ -80,7 +89,8 @@ public:
 
         using namespace rmcs_msgs;
         if ((switch_left == Switch::UNKNOWN || switch_right == Switch::UNKNOWN)
-            || (switch_left == Switch::DOWN && switch_right == Switch::DOWN)) {
+            || (switch_left == Switch::DOWN && switch_right == Switch::DOWN)
+            || (classical_remote_ && !*classical_enabled_)) {
             recovery_yaw_alignment_.reset();
             return two_axis_gimbal_solver.update(TwoAxisGimbalSolver::SetDisabled());
         }
@@ -110,6 +120,9 @@ public:
         if (!two_axis_gimbal_solver.enabled())
             return two_axis_gimbal_solver.update(TwoAxisGimbalSolver::SetToLevel());
 
+        if (classical_remote_ && is_spining(*chassis_mode_))
+            return two_axis_gimbal_solver.update(TwoAxisGimbalSolver::SetControlShift(0., 0.));
+
         constexpr double joystick_sensitivity = 0.006;
         constexpr double mouse_sensitivity = 0.5;
 
@@ -117,6 +130,11 @@ public:
             joystick_sensitivity * joystick_left_->y() + mouse_sensitivity * mouse_velocity_->y();
         double pitch_shift =
             -joystick_sensitivity * joystick_left_->x() + mouse_sensitivity * mouse_velocity_->x();
+
+        if (classical_remote_ && *chassis_mode_ == ChassisMode::AUTO) {
+            // The classical chassis layout uses AUTO yaw exclusively for A/D.
+            yaw_shift += chassis_velocity_->vector.z() / *update_rate_;
+        }
 
         auto error = two_axis_gimbal_solver.update(
             TwoAxisGimbalSolver::SetControlShift(yaw_shift, pitch_shift));
@@ -137,6 +155,11 @@ private:
     InputInterface<rmcs_msgs::Switch> switch_left_;
     InputInterface<Eigen::Vector2d> mouse_velocity_;
     InputInterface<rmcs_msgs::Mouse> mouse_;
+
+    bool classical_remote_ = false;
+    InputInterface<bool> classical_enabled_;
+    InputInterface<rmcs_msgs::ChassisMode> chassis_mode_;
+    InputInterface<BaseLink::DirectionVector> chassis_velocity_;
 
     InputInterface<bool> auto_aim_should_control_;
     InputInterface<Eigen::Vector3d> auto_aim_control_direction_;

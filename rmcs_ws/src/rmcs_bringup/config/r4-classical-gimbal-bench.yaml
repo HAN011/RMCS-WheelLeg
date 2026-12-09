@@ -1,0 +1,117 @@
+# Manual gimbal bench profile. The chassis state estimator is read-only.
+# Keep the chassis torque inputs unbound until the classical hardware host is available.
+rmcs_executor:
+  ros__parameters:
+    update_rate: 1000.0
+    components:
+      - rmcs_core::hardware::WheelLeg -> wheel_leg
+      - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
+      - rmcs_core::controller::chassis::WheelLegChassisController -> wheel_leg_chassis_controller
+      - rmcs_core::controller::chassis::WheelLegStateEstimator -> wheel_leg_state_estimator
+      - rmcs_core::controller::gimbal::SimpleGimbalController -> gimbal_controller
+      - rmcs_core::controller::pid::ErrorPidController -> yaw_angle_pid_controller
+      - rmcs_core::controller::pid::PidController -> yaw_velocity_pid_controller
+      - rmcs_core::controller::gimbal::YawFrictionFeedforward -> yaw_friction_ff
+      - rmcs_core::controller::pid::ErrorPidController -> pitch_angle_pid_controller
+      - rmcs_core::controller::pid::PidController -> pitch_velocity_pid_controller
+      - rmcs_core::controller::gimbal::PitchGravityFeedforward -> pitch_gravity_ff
+
+wheel_leg:
+  ros__parameters:
+    board_serial_bottom_board: AF-CBB3-7053-32C5-F3B5-B460-A786-DA9A-1FF1
+    board_serial_gimbal_board: AF-46C7-7B12-9364-64F6-D95A-E4F4-9299-1B75
+    yaw_motor_zero_point: 58379
+    dm_arming_timeout_ms: 100.0
+    motor_feedback_timeout_ms: 20.0
+    pitch_motor_zero_point: 12637
+
+wheel_leg_chassis_controller:
+  ros__parameters:
+    yaw_rate_max: 4.0
+    following_velocity_kp: 15.0
+    deadzone: 0.05
+    command_height_min: 0.23
+    command_height_max: 0.42
+    default_command_height: 0.305
+    height_rate: 0.3
+    classical_remote: true
+    vx_max: 0.30
+    spin_yaw_rate: 9.42477796076938
+    yaw_stick_rate: 0.35
+    manual_gimbal_yaw_rate_radps: 0.70
+    leg_length_rate_mps: 0.04
+
+gimbal_controller:
+  ros__parameters:
+    classical_remote: true
+    upper_limit: -0.6109
+    lower_limit: 0.5236
+    yaw_manual_velocity_ff_scale: 1.0
+    yaw_manual_velocity_ff_limit: 0.5 # rad/s
+
+yaw_angle_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/yaw/control_angle_error
+    control: /gimbal/yaw/control_velocity
+    feedforward: /gimbal/yaw/manual_reference_velocity_ff
+    kp: 5.25
+    ki: 0.0
+    kd: 0.0
+
+yaw_velocity_pid_controller:
+  ros__parameters:
+    output_min: -13.016528925619838
+    output_max: 13.016528925619838
+    measurement: /gimbal/yaw/velocity_imu
+    setpoint: /gimbal/yaw/control_velocity
+    control: /gimbal/yaw/pid_control_torque
+    kp: 4.338842975206612
+    ki: 0.0
+    kd: 0.0
+
+yaw_friction_ff:
+  ros__parameters:
+    yaw_coulomb_ff: 1.900073586214
+    yaw_static_friction_ff: 2.154345703125
+    yaw_viscous_ff: 0.268394277055
+    yaw_stribeck_velocity: 0.003113460384
+    yaw_ff_velocity_smoothing: 0.05
+    yaw_friction_ff_scale: 1.2
+    yaw_ff_torque_limit: 2.314049586777 # 0.8 N·m at the bench.
+    yaw_ff_slew_rate: 289.256198347107
+    yaw_total_torque_limit: 8.677685950413 # 3.0 N·m at the bench.
+
+pitch_angle_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/pitch/control_angle_error
+    control: /gimbal/pitch/control_velocity
+    kp: 6.0
+    ki: 0.0
+    kd: 0.0
+
+pitch_velocity_pid_controller:
+  ros__parameters:
+    output_min: -13.016528925619838
+    output_max: 13.016528925619838
+    measurement: /gimbal/pitch/velocity_imu
+    setpoint: /gimbal/pitch/control_velocity
+    control: /gimbal/pitch/control_torque
+    feedforward: /gimbal/pitch/torque_ff
+    kp: 4.338842975206612
+    ki: 0.0
+    kd: 0.0
+
+pitch_gravity_ff:
+  ros__parameters:
+    pitch_gravity_ff_gain: 2.6033057851239674
+    pitch_gravity_ff_phase: 0.75
+
+value_broadcaster:
+  ros__parameters:
+    forward_list:
+      - /gimbal/yaw/angle
+      - /gimbal/pitch/angle
+      - /gimbal/yaw/control_torque
+      - /gimbal/pitch/control_torque
+      - /r4_classical/remote/forward_mps
+      - /r4_classical/remote/leg_length_rate_mps
