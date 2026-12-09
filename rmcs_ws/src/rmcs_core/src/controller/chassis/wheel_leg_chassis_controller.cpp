@@ -26,6 +26,7 @@ public:
     WheelLegChassisController()
         : Node{get_component_name(), node::options()} {
         classical_remote_ = get_parameter_or<bool>("classical_remote", false);
+        flat_classical_only_ = get_parameter_or<bool>("flat_classical_only", false);
         node::param("vx_max", vx_max_);
         node::param("spin_yaw_rate", spin_yaw_rate_);
         node::param("yaw_stick_rate", yaw_stick_rate_);
@@ -140,7 +141,7 @@ private:
 
         const bool spin_edge =
             left != Switch::DOWN && last_switch_right_ == Switch::MIDDLE && right == Switch::DOWN;
-        if (spin_edge || (!last_keyboard_.c && keyboard_->c)) {
+        if (!flat_classical_only_ && (spin_edge || (!last_keyboard_.c && keyboard_->c))) {
             if (*control_mode_ == ChassisMode::SPIN_FAST)
                 *control_mode_ = spin_edge ? ChassisMode::STEP_DOWN : ChassisMode::AUTO;
             else {
@@ -242,7 +243,7 @@ private:
             : 0.;
         *leg_rate_ = flat || spin ? -channel(right_->y()) * leg_length_rate_ : 0.;
         *spin_rate_ = spin ? velocity.z() : 0.;
-        if (flat && keyboard_->b && !last_keyboard_.b)
+        if (!flat_classical_only_ && flat && keyboard_->b && !last_keyboard_.b)
             ++*climb_requests_;
     }
 
@@ -272,7 +273,7 @@ private:
     double height_min_, height_max_, nominal_height_, height_rate_;
 
     double manual_gimbal_yaw_rate_ = 0., leg_length_rate_ = 0.;
-    bool classical_remote_ = false;
+    bool classical_remote_ = false, flat_classical_only_ = false;
     bool armed_ = false, was_armed_ = false, disarm_pending_ = false, resetting_ = false;
     bool spin_forward_ = true;
     int height_preset_ = 0;

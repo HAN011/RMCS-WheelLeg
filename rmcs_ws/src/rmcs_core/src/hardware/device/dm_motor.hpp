@@ -127,6 +127,7 @@ public:
     uint32_t send_id() const { return send_id_; }
     uint32_t master_id() const { return master_id_; }
     bool enabled() const { return state_ == State::kEnabled; }
+    bool torque_ready() const { return enabled() && !arming_ && !fault_latched_; }
     double angle() const { return *angle_output_; }
     double velocity() const { return *velocity_output_; }
     double torque() const { return *torque_output_; }

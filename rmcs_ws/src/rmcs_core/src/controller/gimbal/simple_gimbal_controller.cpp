@@ -53,6 +53,12 @@ public:
             register_input("/chassis/control_velocity", chassis_velocity_);
         }
 
+        flat_classical_only_ = get_parameter_or<bool>("flat_classical_only", false);
+        if (flat_classical_only_) {
+            register_input("/r4_classical/flat/drive_active", flat_active_);
+            register_input("/r4_classical/remote/gimbal_yaw_rate_radps", flat_yaw_rate_);
+        }
+
         if (has_parameter("yaw_manual_velocity_ff_scale")) {
             yaw_manual_velocity_ff_scale_ =
                 get_parameter("yaw_manual_velocity_ff_scale").as_double();
@@ -66,7 +72,7 @@ public:
             register_output(
                 "/gimbal/yaw/manual_reference_velocity_ff", yaw_manual_velocity_ff_, 0.);
         }
-        if (classical_remote_ || yaw_manual_velocity_ff_.active())
+        if (classical_remote_ || flat_classical_only_ || yaw_manual_velocity_ff_.active())
             register_input("/predefined/update_rate", update_rate_);
 
         if (has_parameter("yaw_upper_limit"))
@@ -90,7 +96,8 @@ public:
         using namespace rmcs_msgs;
         if ((switch_left == Switch::UNKNOWN || switch_right == Switch::UNKNOWN)
             || (switch_left == Switch::DOWN && switch_right == Switch::DOWN)
-            || (classical_remote_ && !*classical_enabled_)) {
+            || (classical_remote_ && !*classical_enabled_)
+            || (flat_classical_only_ && !*flat_active_)) {
             recovery_yaw_alignment_.reset();
             return two_axis_gimbal_solver.update(TwoAxisGimbalSolver::SetDisabled());
         }
@@ -131,7 +138,9 @@ public:
         double pitch_shift =
             -joystick_sensitivity * joystick_left_->x() + mouse_sensitivity * mouse_velocity_->x();
 
-        if (classical_remote_ && *chassis_mode_ == ChassisMode::AUTO) {
+        if (flat_classical_only_) {
+            yaw_shift = *flat_yaw_rate_ / *update_rate_ + mouse_sensitivity * mouse_velocity_->y();
+        } else if (classical_remote_ && *chassis_mode_ == ChassisMode::AUTO) {
             // The classical chassis layout uses AUTO yaw exclusively for A/D.
             yaw_shift += chassis_velocity_->vector.z() / *update_rate_;
         }
@@ -156,7 +165,9 @@ private:
     InputInterface<Eigen::Vector2d> mouse_velocity_;
     InputInterface<rmcs_msgs::Mouse> mouse_;
 
-    bool classical_remote_ = false;
+    bool classical_remote_ = false, flat_classical_only_ = false;
+    InputInterface<bool> flat_active_;
+    InputInterface<double> flat_yaw_rate_;
     InputInterface<bool> classical_enabled_;
     InputInterface<rmcs_msgs::ChassisMode> chassis_mode_;
     InputInterface<BaseLink::DirectionVector> chassis_velocity_;

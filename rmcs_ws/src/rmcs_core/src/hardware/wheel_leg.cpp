@@ -61,6 +61,8 @@ public:
         command_component_->register_input("/remote/switch/right", gimbal_switch_right_);
         command_component_->register_input(
             "/chassis/control_enable", gimbal_control_enable_, false);
+        command_component_->register_input(
+            "/r4_classical/flat/drive_active", flat_drive_active_, false);
 
         using Srv = std_srvs::srv::Trigger;
         status_service_ = create_service<Srv>(
@@ -126,6 +128,7 @@ private:
                     .set_reversed()
                     .set_reduction_ratio(15.62));
 
+            require_dm_arming_ack_ = wheel_leg.get_parameter_or<bool>("require_dm_arming_ack", false);
             const auto arming_ms = wheel_leg.get_parameter_or<double>("dm_arming_timeout_ms", 100.);
             const auto feedback_ms =
                 wheel_leg.get_parameter_or<double>("motor_feedback_timeout_ms", 20.);
@@ -178,6 +181,7 @@ private:
                     std::uint64_t{0});
             wheel_leg.register_output(
                 "/wheel_leg/imu/last_steady_ns", imu_feedback_ns_, std::uint64_t{0});
+            wheel_leg.register_output("/wheel_leg/remote_fresh", remote_fresh_, false);
             wheel_leg.register_output("/wheel_leg/control_ready", control_ready_, false);
             wheel_leg.register_output("/wheel_leg/control_ready_blockers", ready_blockers_, 0);
             wheel_leg.register_output("/referee/serial", referee_serial_);
@@ -231,6 +235,7 @@ private:
             // so a lost remote still resets the chassis.
             dr16_.set_timeout_enabled(true);
             dr16_.update_status();
+            *remote_fresh_ = dr16_.fresh_for(std::chrono::milliseconds{60});
 
             for (std::size_t i = 0; i < motor_feedback_ns_.size(); ++i)
                 *motor_feedback_ns_[i] = motor_received_ns_[i].load(std::memory_order_relaxed);
@@ -299,9 +304,12 @@ private:
                     blockers |= 1 << i;
             if (!feedback_fresh(now, *imu_feedback_ns_, kImuTimeout))
                 blockers |= 1 << 6;
+            const auto ready = [this](const device::DmMotor& motor) {
+                return require_dm_arming_ack_ ? motor.torque_ready() : motor.enabled();
+            };
             const std::array enabled{
-                chassis_left_hip_motor_.enabled(), chassis_left_knee_motor_.enabled(),
-                chassis_right_hip_motor_.enabled(), chassis_right_knee_motor_.enabled()};
+                ready(chassis_left_hip_motor_), ready(chassis_left_knee_motor_),
+                ready(chassis_right_hip_motor_), ready(chassis_right_knee_motor_)};
             for (std::size_t i = 0; i < enabled.size(); ++i)
                 if (!enabled[i])
                     blockers |= 1 << (7 + i);
@@ -421,6 +429,7 @@ private:
         device::DmMotor chassis_left_knee_motor_, chassis_right_knee_motor_;
         OutputInterface<bool> control_ready_;
         OutputInterface<int> ready_blockers_;
+        bool require_dm_arming_ack_ = false;
         std::uint64_t motor_feedback_timeout_ns_ = 20'000'000;
         std::array<OutputInterface<std::uint64_t>, 6> motor_feedback_ns_;
         std::array<std::atomic<std::uint64_t>, 6> motor_received_ns_{};
@@ -433,6 +442,7 @@ private:
         device::Buffercap buffercap_;
         device::Tof left_tof_, right_tof_;
         device::Dr16 dr16_;
+        OutputInterface<bool> remote_fresh_;
 
         device::Bmi088Ekf bmi088_;
         device::BoardClockLifter board_clock_lifter_;
@@ -674,7 +684,8 @@ private:
         // leg feedback or a finite torque command before sending its clear/run sequence.
         const bool gimbal_requested = left != Switch::UNKNOWN && right != Switch::UNKNOWN
                                    && !(left == Switch::DOWN && right == Switch::DOWN)
-                                   && (!gimbal_control_enable_.ready() || *gimbal_control_enable_);
+                                   && (!gimbal_control_enable_.ready() || *gimbal_control_enable_)
+                                   && (!flat_drive_active_.ready() || *flat_drive_active_);
         chassis_board_->command_update(gimbal_requested);
         gimbal_board_->command_update(gimbal_requested);
     }
@@ -685,7 +696,7 @@ private:
 
     OutputInterface<rmcs_description::Tf> tf_;
     InputInterface<rmcs_msgs::Switch> gimbal_switch_left_, gimbal_switch_right_;
-    InputInterface<bool> gimbal_control_enable_;
+    InputInterface<bool> gimbal_control_enable_, flat_drive_active_;
 
     std::unique_ptr<ChassisBoard> chassis_board_;
     std::unique_ptr<GimbalBoard> gimbal_board_;

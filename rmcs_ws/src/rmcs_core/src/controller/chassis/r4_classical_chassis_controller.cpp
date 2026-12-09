@@ -1,0 +1,358 @@
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
+#include <numbers>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <eigen3/Eigen/Geometry>
+#include <pluginlib/class_list_macros.hpp>
+#include <rclcpp/node.hpp>
+#include <rmcs_executor/component.hpp>
+#include <rmcs_msgs/chassis_mode.hpp>
+#include <rmcs_msgs/keyboard.hpp>
+#include <rmcs_msgs/switch.hpp>
+#include <rmcs_utility/rclcpp/node_mixin.hpp>
+
+#include "r4_classical_drive_state.hpp"
+#include "r4_vmc_kinematics.hpp"
+#include "wheel_leg/joint_coordinates.hpp"
+
+namespace rmcs_core::controller::chassis {
+namespace {
+
+constexpr double dt = .001;
+constexpr double tau = 2. * std::numbers::pi;
+constexpr double degree = std::numbers::pi / 180.;
+constexpr double min_length = .20, max_length = .30;
+constexpr std::array wheel_forward_signs{1., -1.};
+constexpr int dm_enable_blockers = 0x780;
+
+struct LengthFeedback {
+    void reset(double length) {
+        previous = length;
+        state1 = state2 = length / 4.;
+    }
+
+    double force(double reference, double length) {
+        const double state =
+            .0674552738890719 * length + 1.1429805025399 * state1 - .412801598096189 * state2;
+        const double filtered = state + 2. * state1 + state2;
+        const double rate = (filtered - previous) / dt;
+        previous = filtered;
+        state2 = state1;
+        state1 = state;
+        return std::clamp(150. * (std::clamp(10. * (reference - filtered), -1.5, 1.5) - rate),
+                          -500., 500.);
+    }
+
+    double previous{}, state1{}, state2{};
+};
+
+struct Side {
+    r4_vmc::Leg leg;
+    double endpoint_speed{}, horizontal_offset{}, swing_rate{}, carrier_rate{};
+};
+
+struct Feedback {
+    std::array<Side, 2> sides{};
+    double pitch{}, roll{}, yaw{}, yaw_ref{}, yaw_rate{}, actual{}, rolling_projection{};
+    bool finite{}, vmc_valid{};
+};
+
+} // namespace
+
+class R4ClassicalChassisController final
+    : public rmcs_executor::Component
+    , public rclcpp::Node
+    , public rmcs_utility::NodeMixin {
+public:
+    R4ClassicalChassisController()
+        : Node{get_component_name(), node::options()}
+        , calibrated_{get_parameter_or<bool>("calibration_confirmed", false)}
+        , offsets_{calibration_array<4>("leg_encoder_offset_correction_rad", 0., -.5, .5)}
+        , springs_{calibration_array<2>("spring_full_extension_m", .232, .20, .25),
+                   calibration_array<2>("spring_force_scale", 1., .5, 1.5)}
+        , supported_mass_{get_parameter("supported_mass_kg").as_double()}
+        , wheel_radius_{get_parameter_or<double>("wheel_radius_m", .059944285079836845)} {
+        if (!(supported_mass_ > 0. && supported_mass_ <= 100.)
+            || !(wheel_radius_ > .03 && wheel_radius_ < .10))
+            throw std::invalid_argument("Invalid R4 supported mass or wheel radius");
+
+        register_input("/predefined/update_rate", rate_);
+        register_input("/wheel_leg/state/position", position_);
+        register_input("/wheel_leg/state/velocity", velocity_);
+        register_input("/wheel_leg/state/gravity", gravity_);
+        register_input("/wheel_leg/imu/quaternion", orientation_);
+        register_input("/wheel_leg/imu/angular_velocity", omega_);
+        register_input("/gimbal/yaw/angle", gimbal_yaw_);
+        register_input("/remote/switch/left", left_);
+        register_input("/remote/switch/right", right_);
+        register_input("/remote/joystick/left", left_stick_);
+        register_input("/remote/joystick/right", right_stick_);
+        register_input("/remote/keyboard", keyboard_);
+        register_input("/r4_classical/remote/enabled", enabled_);
+        register_input("/r4_classical/remote/emergency_stop", stop_);
+        register_input("/r4_classical/remote/forward_mps", forward_);
+        register_input("/r4_classical/remote/leg_length_rate_mps", lift_);
+        register_input("/chassis/control_mode", mode_);
+        register_input("/chassis/reset_count", reset_count_);
+        register_input("/wheel_leg/control_ready", ready_);
+        register_input("/wheel_leg/control_ready_blockers", blockers_);
+        register_input("/wheel_leg/remote_fresh", remote_fresh_);
+
+        register_output("/r4_classical/observation", observation_, std::vector<double>(40));
+        register_output("/r4_classical/observation_valid", valid_, false);
+        register_output("/r4_classical/flat/state", state_output_, static_cast<int>(state_));
+        register_output("/r4_classical/flat/engage", engage_, 0.);
+        register_output("/r4_classical/flat/vmc_valid", vmc_valid_, false);
+        register_output("/r4_classical/flat/feedback", telemetry_, std::vector<double>(13));
+    }
+
+    void before_updating() override {
+        if (*rate_ != 1000.)
+            throw std::invalid_argument("R4 flat chassis requires a 1000 Hz executor");
+    }
+
+    void update() override {
+        auto feedback = measure_feedback();
+        const bool reset = std::exchange(last_reset_, *reset_count_) != *reset_count_;
+        update_state(feedback, reset);
+        *valid_ = state_ == R4ClassicalDriveState::active;
+        *state_output_ = static_cast<int>(state_);
+        *vmc_valid_ = feedback.vmc_valid;
+        *engage_ = 0.;
+        if (*valid_) {
+            update_observation(feedback);
+            *engage_ = std::min(++engage_ticks_, 25) / 25.;
+        }
+        const auto& left = feedback.sides[0].leg;
+        const auto& right = feedback.sides[1].leg;
+        *telemetry_ = {distance_, feedback.actual, speed_ref_, position_ref_, feedback.pitch,
+                       feedback.roll, feedback.yaw, feedback.yaw_ref, length_ref_,
+                       left.length, right.length, left.pose.pin_distance, right.pose.pin_distance};
+    }
+
+private:
+    template <std::size_t N>
+    std::array<double, N> calibration_array(const char* name, double initial, double min, double max) {
+        const auto values = get_parameter_or<std::vector<double>>(name, std::vector<double>(N, initial));
+        if (values.size() != N || !std::ranges::all_of(values, [=](double value) {
+                return value >= min && value <= max;
+            }))
+            throw std::invalid_argument(std::string{"Invalid R4 calibration parameter: "} + name);
+        std::array<double, N> result{};
+        std::ranges::copy(values, result.begin());
+        return result;
+    }
+
+    Feedback measure_feedback() const {
+        Feedback f;
+        const auto& g = *gravity_;
+        const auto& q = *orientation_;
+        if (!g.allFinite() || !q.coeffs().allFinite() || !omega_->allFinite()
+            || std::abs(q.squaredNorm() - 1.) > .01 || !std::isfinite(*gimbal_yaw_)
+            || !std::ranges::all_of(*position_, [](double x) { return std::isfinite(x); })
+            || !std::ranges::all_of(*velocity_, [](double x) { return std::isfinite(x); }))
+            return f;
+
+        const Eigen::Matrix3d rotation = q.normalized().toRotationMatrix();
+        f.pitch = std::atan2(g.x(), -g.z());
+        f.roll = std::atan2(-g.y(), -g.z());
+        f.yaw = std::atan2(rotation(1, 0), rotation(0, 0));
+        f.yaw_rate = omega_->z();
+        f.yaw_ref = std::remainder(f.yaw + *gimbal_yaw_, tau);
+        f.finite = true;
+        const Eigen::Vector3d forward_body =
+            rotation.transpose() * Eigen::Vector3d{std::cos(f.yaw), std::sin(f.yaw), 0.};
+        const Eigen::Vector3d rolling = Eigen::Vector3d::UnitY().cross(-g);
+        f.rolling_projection = rolling.stableNormalized().dot(forward_body);
+
+        const auto& q_joint = *position_;
+        const auto& dq = *velocity_;
+        const auto legs = wheel_leg::continuous_legs(
+            {q_joint[0] + offsets_[0], q_joint[1] + offsets_[1],
+             q_joint[2] + offsets_[2], q_joint[3] + offsets_[3]}, wheel_leg::kWindingBounds);
+        for (std::size_t side = 0; side < f.sides.size(); ++side) {
+            const auto i = 2 * side;
+            auto& sample = f.sides[side];
+            auto& leg = sample.leg;
+            if (!r4_vmc::measure(side, {legs[i], legs[i + 1]}, springs_, leg))
+                return f;
+
+            const auto wheel = leg.pose.wheel;
+            const auto endpoint_rate = dq[i] * leg.wheel_jac[0] + dq[i + 1] * leg.wheel_jac[1];
+            const Eigen::Vector3d center{wheel.x, 0., wheel.z};
+            sample.horizontal_offset = forward_body.dot(center);
+            sample.endpoint_speed = forward_body.dot(
+                Eigen::Vector3d{endpoint_rate.x, 0., endpoint_rate.z} + omega_->cross(center));
+            sample.carrier_rate =
+                leg.carrier_pitch_jac[0] * dq[i] + leg.carrier_pitch_jac[1] * dq[i + 1];
+            sample.swing_rate = omega_->y() - leg.swing_jac[0] * dq[i] - leg.swing_jac[1] * dq[i + 1];
+
+            // The encoder measures spin relative to the moving wheel carrier. Subtract
+            // wheel-center motion relative to the chassis from the inferred ground speed.
+            f.actual += .5 * (wheel_radius_ * f.rolling_projection
+                * (wheel_forward_signs[side] * dq[4 + side] + omega_->y() + sample.carrier_rate)
+                - sample.endpoint_speed);
+        }
+        f.vmc_valid = true;
+        return f;
+    }
+
+    void update_state(const Feedback& f, bool reset) {
+        using enum R4ClassicalDriveState;
+        using rmcs_msgs::ChassisMode;
+        using rmcs_msgs::Switch;
+        const auto left = *left_, right = *right_;
+        const bool middle = left == Switch::MIDDLE && right == Switch::MIDDLE;
+        const bool down = left == Switch::DOWN && right == Switch::DOWN;
+        const bool switch_transition = (left == Switch::DOWN && right == Switch::MIDDLE)
+                                    || (right == Switch::DOWN && left == Switch::MIDDLE);
+        const bool neutral = left_stick_->cwiseAbs().maxCoeff() <= .05
+                          && right_stick_->cwiseAbs().maxCoeff() <= .05
+                          && !keyboard_->w && !keyboard_->s && !keyboard_->a && !keyboard_->d;
+        const bool upright = f.finite && std::abs(f.pitch) <= 45. * degree
+                           && std::abs(f.roll) <= 45. * degree;
+        const bool flat = *mode_ == ChassisMode::AUTO || *mode_ == ChassisMode::STEP_DOWN;
+
+        if (!calibrated_) {
+            state_ = locked;
+        } else if (!*remote_fresh_) {
+            state_ = fault;
+        } else if (down) {
+            state_ = standby;
+        } else if (state_ == standby && switch_transition) {
+            return;
+        } else if (reset || !middle || !*enabled_ || *stop_ || !flat || !upright || !f.vmc_valid
+                   || (*blockers_ & ~dm_enable_blockers) != 0
+                   || !left_stick_->allFinite() || !right_stick_->allFinite()
+                   || !std::isfinite(*forward_) || !std::isfinite(*lift_)) {
+            state_ = fault;
+        } else if (state_ == active) {
+            if (!*ready_ || *blockers_ != 0)
+                state_ = fault;
+        } else if (state_ == standby || state_ == arming) {
+            if (state_ == standby)
+                arming_ticks_ = 0;
+            const bool capture_ok = neutral && std::abs(f.pitch) <= 10. * degree
+                && std::abs(f.roll) <= 10. * degree && omega_->norm() <= .5
+                && std::abs(f.actual) <= .15
+                && std::ranges::all_of(f.sides, [](const Side& side) {
+                    return std::abs(side.leg.swing) <= 15. * degree;
+                });
+            if (!capture_ok || ++arming_ticks_ > 150) {
+                state_ = fault;
+            } else if (*ready_ && *blockers_ == 0) {
+                state_ = active;
+                engage_ticks_ = 0;
+                distance_ = speed_ref_ = position_ref_ = 0.;
+                const double length = mean_length(f);
+                length_ref_ = std::clamp(length, min_length, max_length);
+                length_feedback_.reset(length);
+                previous_ = f;
+                previous_wheel_ = {(*position_)[4], (*position_)[5]};
+            } else {
+                state_ = arming;
+            }
+        }
+    }
+
+    static double mean_length(const Feedback& f) {
+        return std::midpoint(f.sides[0].leg.length, f.sides[1].leg.length);
+    }
+
+    void update_observation(const Feedback& f) {
+        auto& obs = *observation_;
+        for (std::size_t side = 0; side < f.sides.size(); ++side) {
+            const auto& measured = f.sides[side];
+            const auto& prior = previous_.sides[side];
+            const double wheel = (*position_)[side + 4];
+            const double roll = wheel_forward_signs[side] * std::remainder(wheel - previous_wheel_[side], tau)
+                + std::remainder(f.pitch - previous_.pitch
+                    + measured.leg.pose.carrier_pitch - prior.leg.pose.carrier_pitch, tau);
+            distance_ += .5 * (wheel_radius_ * std::midpoint(f.rolling_projection, previous_.rolling_projection)
+                * roll - (measured.horizontal_offset - prior.horizontal_offset));
+            previous_wheel_[side] = wheel;
+        }
+
+        const double target_speed = std::clamp(*forward_, -.30, .30);
+        const double new_speed = speed_ref_ + std::clamp(target_speed - speed_ref_, -.30 * dt, .30 * dt);
+        position_ref_ += std::midpoint(speed_ref_, new_speed) * dt;
+        speed_ref_ = new_speed;
+        length_ref_ = std::clamp(length_ref_ + std::clamp(*lift_, -.04, .04) * dt, min_length, max_length);
+        const double radial = length_feedback_.force(length_ref_, mean_length(f));
+        const double roll_force = 105. * f.roll + 9. * omega_->x();
+        const double yaw_error = std::remainder(f.yaw - f.yaw_ref, tau);
+        obs[0] = distance_ - position_ref_;
+        obs[1] = f.actual - speed_ref_;
+        obs[2] = std::clamp(yaw_error, -1.5, 1.5);
+        obs[3] = f.yaw_rate;
+        obs[8] = f.pitch;
+        obs[9] = omega_->y();
+        for (std::size_t side = 0; side < f.sides.size(); ++side) {
+            const auto& measured = f.sides[side];
+            const auto& leg = measured.leg;
+            const auto wheel = leg.pose.wheel;
+            obs[4 + side * 2] = f.pitch - leg.swing;
+            obs[5 + side * 2] = measured.swing_rate;
+            obs[10 + side] = leg.length;
+            obs[12 + side * 4] = leg.wheel_jac[0].x;
+            obs[13 + side * 4] = leg.wheel_jac[1].x;
+            obs[14 + side * 4] = leg.wheel_jac[0].z;
+            obs[15 + side * 4] = leg.wheel_jac[1].z;
+            obs[20 + side * 2] = wheel.x;
+            obs[21 + side * 2] = wheel.z;
+            obs[24 + side] = radial + supported_mass_ * .5 * 9.81
+                * (wheel.x * gravity_->x() + wheel.z * gravity_->z()) / leg.length
+                - wheel_forward_signs[side] * roll_force;
+            std::ranges::copy(leg.spring_torque, obs.begin() + 27 + side * 2);
+        }
+        const double split_error = obs[6] - obs[4];
+        double split_rate = obs[5] - obs[7];
+        if (std::abs(split_rate) <= std::numeric_limits<double>::epsilon()) {
+            const double last_split = previous_.sides[0].leg.swing - previous_.sides[1].leg.swing;
+            split_rate = (split_error - last_split) / dt;
+        }
+        obs[26] = std::clamp(360. * split_error + .005 * split_rate, -10., 10.);
+        previous_ = f;
+        // Slots 31–38 are zero for the normal schedule, with no wheel override.
+        obs[39] = 1.;
+    }
+
+    const bool calibrated_;
+    const std::array<double, 4> offsets_;
+    const r4_vmc::Calibration springs_;
+    const double supported_mass_, wheel_radius_;
+    R4ClassicalDriveState state_ = R4ClassicalDriveState::locked;
+    int arming_ticks_{}, engage_ticks_{};
+    std::size_t last_reset_{};
+    double distance_{}, position_ref_{}, speed_ref_{}, length_ref_{};
+    Feedback previous_;
+    std::array<double, 2> previous_wheel_{};
+    LengthFeedback length_feedback_;
+    InputInterface<double> rate_, gimbal_yaw_, forward_, lift_;
+    InputInterface<wheel_leg::JointVector> position_, velocity_;
+    InputInterface<Eigen::Vector3d> gravity_, omega_;
+    InputInterface<Eigen::Quaterniond> orientation_;
+    InputInterface<rmcs_msgs::Switch> left_, right_;
+    InputInterface<Eigen::Vector2d> left_stick_, right_stick_;
+    InputInterface<rmcs_msgs::Keyboard> keyboard_;
+    InputInterface<rmcs_msgs::ChassisMode> mode_;
+    InputInterface<bool> enabled_, stop_, ready_, remote_fresh_;
+    InputInterface<int> blockers_;
+    InputInterface<std::size_t> reset_count_;
+    OutputInterface<int> state_output_;
+    OutputInterface<double> engage_;
+    OutputInterface<bool> valid_, vmc_valid_;
+    OutputInterface<std::vector<double>> observation_, telemetry_;
+};
+
+} // namespace rmcs_core::controller::chassis
+
+PLUGINLIB_EXPORT_CLASS(
+    rmcs_core::controller::chassis::R4ClassicalChassisController, rmcs_executor::Component)

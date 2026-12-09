@@ -47,13 +47,16 @@ public:
         uart_data += 4;
         data_part3_.store(part3, std::memory_order::relaxed);
 
-        last_remote_control_received_at_ = Clock::now();
-        valid_ = true;
+        received_at_.store(Clock::now(), std::memory_order_release);
     }
 
     void update_status() {
-        const auto now = Clock::now();
-        refresh_validity(now);
+        const auto received = received_at_.load(std::memory_order_acquire);
+        if (received != observed_at_) {
+            observed_at_ = received;
+            valid_ = true;
+        }
+        refresh_validity(Clock::now());
         if (!valid_)
             return;
 
@@ -154,6 +157,10 @@ public:
 
     bool valid() const noexcept { return valid_; }
 
+    bool fresh_for(std::chrono::milliseconds timeout) const noexcept {
+        return valid_ && Clock::now() - observed_at_ <= timeout;
+    }
+
     void set_timeout_enabled(bool enabled) { timeout_enabled_ = enabled; }
 
     double rotary_knob() const { return rotary_knob_; }
@@ -192,7 +199,7 @@ private:
     static constexpr auto kFreshTimeout = std::chrono::milliseconds(500);
 
     void refresh_validity(const TimePoint now) {
-        if (!timeout_enabled_ || !valid_ || now - last_remote_control_received_at_ <= kFreshTimeout)
+        if (!timeout_enabled_ || !valid_ || now - observed_at_ <= kFreshTimeout)
             return;
 
         reset_remote_control_state();
@@ -278,7 +285,8 @@ private:
 
     double rotary_knob_ = 0.0;
     rmcs_msgs::Switch rotary_knob_switch_ = rmcs_msgs::Switch::UNKNOWN;
-    TimePoint last_remote_control_received_at_ = TimePoint::min();
+    std::atomic<TimePoint> received_at_{TimePoint::min()};
+    TimePoint observed_at_ = TimePoint::min();
     bool valid_ = false;
     bool timeout_enabled_ = true;
 };
