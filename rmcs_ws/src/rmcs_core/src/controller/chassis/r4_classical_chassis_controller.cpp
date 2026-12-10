@@ -29,6 +29,7 @@ constexpr double dt = .001;
 constexpr double tau = 2. * std::numbers::pi;
 constexpr double degree = std::numbers::pi / 180.;
 constexpr double min_length = .20, max_length = .30;
+constexpr double preparation_length_target = .18;
 constexpr double preparation_length_rate = .020;
 constexpr double preparation_swing_rate = .20;
 constexpr int spring_ramp_ticks = 5;
@@ -301,7 +302,8 @@ private:
             if (!*ready_ || *blockers_ != 0)
                 state_ = fault;
         } else if (in_preparation) {
-            if (preparing_now && preparation_ready_ && preparation_pose(f) && capture_pose
+            // The preparation target is informational. The operator requests capture with the switch.
+            if (preparing_now && capture_pose && capture_swing_ok(f, false)
                 && *ready_ && *blockers_ == 0) {
                 activate(f, true);
             } else {
@@ -310,11 +312,7 @@ private:
         } else if (state_ == standby || state_ == arming) {
             if (state_ == standby)
                 arming_ticks_ = 0;
-            const bool capture_ok = capture_pose && std::ranges::all_of(f.sides, [this](const Side& side) {
-                    return vmc_preparation_
-                        ? std::abs(side.leg.swing) <= 15. * degree && side.leg.length <= .315
-                        : std::abs(side.leg.swing) <= 80. * degree;
-                });
+            const bool capture_ok = capture_pose && capture_swing_ok(f, vmc_preparation_);
             if (!capture_ok || ++arming_ticks_ > 150) {
                 state_ = fault;
             } else if (*ready_ && *blockers_ == 0) {
@@ -337,9 +335,17 @@ private:
         previous_wheel_ = {(*position_)[4], (*position_)[5]};
     }
 
+    static bool capture_swing_ok(const Feedback& f, bool require_compact_pose) {
+        const double swing_limit = (require_compact_pose ? 15. : 80.) * degree;
+        return std::ranges::all_of(f.sides, [&](const Side& side) {
+            return std::abs(side.leg.swing) <= swing_limit
+                && (!require_compact_pose || side.leg.length <= .315);
+        });
+    }
+
     static bool preparation_pose(const Feedback& f) {
         return std::ranges::all_of(f.sides, [](const Side& side) {
-            return std::abs(side.leg.length - max_length) <= .015
+            return std::abs(side.leg.length - preparation_length_target) <= .015
                 && std::abs(side.leg.swing) <= 10. * degree;
         });
     }
@@ -358,7 +364,7 @@ private:
             const std::size_t i = 2 * side;
             auto& length = preparation_length_ref_[side];
             auto& swing = preparation_swing_ref_[side];
-            length += std::clamp(max_length - length, -dt * preparation_length_rate,
+            length += std::clamp(preparation_length_target - length, -dt * preparation_length_rate,
                                  dt * preparation_length_rate);
             swing += std::clamp(-swing, -dt * preparation_swing_rate, dt * preparation_swing_rate);
             const double length_rate = leg.length_jac[0] * dq[i] + leg.length_jac[1] * dq[i + 1];
@@ -373,7 +379,7 @@ private:
                     spring_engage * std::clamp(radial_torque, -20., 20.) + engage * swing_torque,
                     -20., 20.);
             }
-            settled = settled && std::abs(length - max_length) <= .001 && std::abs(swing) <= degree
+            settled = settled && std::abs(length - preparation_length_target) <= .001 && std::abs(swing) <= degree
                 && std::abs(length_rate) <= .04 && std::abs(swing_rate) <= .25;
         }
         preparation_settled_ticks_ = settled ? std::min(preparation_settled_ticks_ + 1, 100) : 0;
