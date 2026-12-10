@@ -16,6 +16,7 @@ rmcs_executor:
       - rmcs_core::controller::pid::ErrorPidController -> pitch_angle_pid_controller
       - rmcs_core::controller::pid::PidController -> pitch_velocity_pid_controller
       - rmcs_core::controller::gimbal::PitchGravityFeedforward -> pitch_gravity_ff
+      - rmcs_rl::StateMirror -> flat_mirror
       - rmcs_core::debug::ValueCollector -> value_collector
 
 wheel_leg:
@@ -25,6 +26,7 @@ wheel_leg:
     yaw_motor_zero_point: 58379
     dm_arming_timeout_ms: 100.0
     require_dm_arming_ack: true
+    alternate_leg_can: true
     motor_feedback_timeout_ms: 20.0
     pitch_motor_zero_point: 12637
 
@@ -125,6 +127,26 @@ r4_classical_effort:
     gated_output: true
     model_path: models/r4_classical/policy.onnx
 
+flat_mirror:
+  ros__parameters:
+    topic_prefix: /r4_classical/telemetry
+    frame_id: base_link
+    rate: 50.0
+    values:
+      flat:
+        feedback: /r4_classical/flat/feedback
+        state: /r4_classical/flat/state
+        drive_active: /r4_classical/flat/drive_active
+        vmc_valid: /r4_classical/flat/vmc_valid
+      gimbal:
+        yaw: /gimbal/yaw/angle
+        pitch: /gimbal/pitch/angle
+      chassis:
+        angular_velocity: /wheel_leg/imu/angular_velocity
+        blockers: /wheel_leg/control_ready_blockers
+        remote_fresh: /wheel_leg/remote_fresh
+        left_switch: /remote/switch/left
+        right_switch: /remote/switch/right
 
 value_collector:
   ros__parameters:

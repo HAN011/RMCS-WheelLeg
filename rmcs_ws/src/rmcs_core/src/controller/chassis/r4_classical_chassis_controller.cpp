@@ -129,6 +129,16 @@ public:
         if (*valid_) {
             update_observation(feedback);
             *engage_ = std::min(++engage_ticks_, 25) / 25.;
+        } else if (state_ == R4ClassicalDriveState::locked) {
+            // Make passive odometry available for direction checks with calibration locked.
+            const bool fresh = feedback.vmc_valid && (*blockers_ & ~dm_enable_blockers) == 0;
+            if (fresh && locked_odometry_ready_)
+                update_distance(feedback);
+            else if (fresh)
+                previous_wheel_ = {(*position_)[4], (*position_)[5]};
+            if (fresh)
+                previous_ = feedback;
+            locked_odometry_ready_ = fresh;
         }
         const auto& left = feedback.sides[0].leg;
         const auto& right = feedback.sides[1].leg;
@@ -266,8 +276,7 @@ private:
         return std::midpoint(f.sides[0].leg.length, f.sides[1].leg.length);
     }
 
-    void update_observation(const Feedback& f) {
-        auto& obs = *observation_;
+    void update_distance(const Feedback& f) {
         for (std::size_t side = 0; side < f.sides.size(); ++side) {
             const auto& measured = f.sides[side];
             const auto& prior = previous_.sides[side];
@@ -279,7 +288,11 @@ private:
                 * roll - (measured.horizontal_offset - prior.horizontal_offset));
             previous_wheel_[side] = wheel;
         }
+    }
 
+    void update_observation(const Feedback& f) {
+        auto& obs = *observation_;
+        update_distance(f);
         const double target_speed = std::clamp(*forward_, -.30, .30);
         const double new_speed = speed_ref_ + std::clamp(target_speed - speed_ref_, -.30 * dt, .30 * dt);
         position_ref_ += std::midpoint(speed_ref_, new_speed) * dt;
@@ -330,6 +343,7 @@ private:
     const double supported_mass_, wheel_radius_;
     R4ClassicalDriveState state_ = R4ClassicalDriveState::locked;
     int arming_ticks_{}, engage_ticks_{};
+    bool locked_odometry_ready_ = false;
     std::size_t last_reset_{};
     double distance_{}, position_ref_{}, speed_ref_{}, length_ref_{};
     Feedback previous_;

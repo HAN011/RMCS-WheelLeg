@@ -136,6 +136,11 @@ public:
                                        : std::numeric_limits<double>::quiet_NaN();
     }
 
+    bool requires_immediate_disable() const {
+        return !std::isfinite(control_torque())
+            && (state_ != State::kDisabled || arming_deadline_.has_value());
+    }
+
     // A new enabled feedback frame must acknowledge arming before torque is transmitted.
     CanPacket8 generate_command(Clock::time_point now = Clock::now()) {
         const double torque = control_torque();

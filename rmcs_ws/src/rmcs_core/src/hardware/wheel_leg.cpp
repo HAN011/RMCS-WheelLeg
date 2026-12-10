@@ -129,6 +129,7 @@ private:
                     .set_reduction_ratio(15.62));
 
             require_dm_arming_ack_ = wheel_leg.get_parameter_or<bool>("require_dm_arming_ack", false);
+            alternate_leg_can_ = wheel_leg.get_parameter_or<bool>("alternate_leg_can", false);
             const auto arming_ms = wheel_leg.get_parameter_or<double>("dm_arming_timeout_ms", 100.);
             const auto feedback_ms =
                 wheel_leg.get_parameter_or<double>("motor_feedback_timeout_ms", 20.);
@@ -273,22 +274,18 @@ private:
                          CanPacket8::PaddingQuarter{}, supercap_.generate_command()}
                          .as_bytes()});
 
-            builder.can_transmit(
-                Spec::kCans.kCan1,
-                {.can_id = chassis_left_hip_motor_.send_id(),
-                 .can_data = chassis_left_hip_motor_.generate_command().as_bytes()});
-            builder.can_transmit(
-                Spec::kCans.kCan1,
-                {.can_id = chassis_right_hip_motor_.send_id(),
-                 .can_data = chassis_right_hip_motor_.generate_command().as_bytes()});
-            builder.can_transmit(
-                Spec::kCans.kCan2,
-                {.can_id = chassis_left_knee_motor_.send_id(),
-                 .can_data = chassis_left_knee_motor_.generate_command().as_bytes()});
-            builder.can_transmit(
-                Spec::kCans.kCan2,
-                {.can_id = chassis_right_knee_motor_.send_id(),
-                 .can_data = chassis_right_knee_motor_.generate_command().as_bytes()});
+            const auto send_leg_command = [&](const Spec::Can& can, DmMotor& motor, bool due) {
+                // Disable immediately even if the motor is between its regular transmit slots.
+                if (!alternate_leg_can_ || due || motor.requires_immediate_disable())
+                    builder.can_transmit(
+                        can, {.can_id = motor.send_id(),
+                              .can_data = motor.generate_command().as_bytes()});
+            };
+            send_leg_command(Spec::kCans.kCan1, chassis_left_hip_motor_, poll_left_leg_);
+            send_leg_command(Spec::kCans.kCan1, chassis_right_hip_motor_, !poll_left_leg_);
+            send_leg_command(Spec::kCans.kCan2, chassis_left_knee_motor_, poll_left_leg_);
+            send_leg_command(Spec::kCans.kCan2, chassis_right_knee_motor_, !poll_left_leg_);
+            poll_left_leg_ = !poll_left_leg_;
             if (auto packet = gimbal_yaw_motor_.generate_drive_command(gimbal_requested))
                 builder.can_transmit(
                     Spec::kCans.kCan3, {.can_id = 0x141, .can_data = packet->as_bytes()});
@@ -430,6 +427,8 @@ private:
         OutputInterface<bool> control_ready_;
         OutputInterface<int> ready_blockers_;
         bool require_dm_arming_ack_ = false;
+        bool alternate_leg_can_ = false;
+        bool poll_left_leg_ = true;
         std::uint64_t motor_feedback_timeout_ns_ = 20'000'000;
         std::array<OutputInterface<std::uint64_t>, 6> motor_feedback_ns_;
         std::array<std::atomic<std::uint64_t>, 6> motor_received_ns_{};
