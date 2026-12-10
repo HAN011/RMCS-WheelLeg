@@ -118,6 +118,7 @@ flat_chassis:
   ros__parameters:
     calibration_confirmed: false
     vmc_preparation: true
+    roll_zero_rad: 0.0 # Mean measured roll with the chassis level and stationary.
     leg_encoder_offset_correction_rad: [0.0, 0.0, 0.0, 0.0]
     spring_full_extension_m: [0.232, 0.232]
     spring_force_scale: [1.0, 1.0]
@@ -137,6 +138,8 @@ flat_mirror:
     values:
       flat:
         feedback: /r4_classical/flat/feedback
+        roll_measured_rad: /r4_classical/flat/roll_measured_rad
+        roll_corrected_rad: /r4_classical/flat/roll_corrected_rad
         state: /r4_classical/flat/state
         drive_active: /r4_classical/flat/drive_active
         vmc_valid: /r4_classical/flat/vmc_valid
@@ -174,6 +177,8 @@ value_collector:
       - /r4_classical/flat/yaw_rate_reference
       - /r4_classical/flat/swing
       - /r4_classical/flat/feedback
+      - /r4_classical/flat/roll_measured_rad
+      - /r4_classical/flat/roll_corrected_rad
       - /r4_classical/observation_valid
       - /r4_classical/observation
       - /r4_classical/inference_count

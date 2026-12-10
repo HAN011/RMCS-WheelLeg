@@ -74,7 +74,8 @@ struct Side {
 
 struct Feedback {
     std::array<Side, 2> sides{};
-    double pitch{}, roll{}, yaw{}, yaw_ref{}, yaw_rate{}, actual{}, rolling_projection{};
+    double pitch{}, roll_measured{}, roll_corrected{};
+    double yaw{}, yaw_ref{}, yaw_rate{}, actual{}, rolling_projection{};
     bool finite{}, vmc_valid{};
 };
 
@@ -93,7 +94,10 @@ public:
         , springs_{calibration_array<2>("spring_full_extension_m", .232, .20, .25),
                    calibration_array<2>("spring_force_scale", 1., .5, 1.5)}
         , supported_mass_{get_parameter("supported_mass_kg").as_double()}
-        , wheel_radius_{get_parameter_or<double>("wheel_radius_m", .059944285079836845)} {
+        , wheel_radius_{get_parameter_or<double>("wheel_radius_m", .059944285079836845)}
+        , roll_zero_rad_{get_parameter_or<double>("roll_zero_rad", 0.)} {
+        if (!std::isfinite(roll_zero_rad_))
+            throw std::invalid_argument("roll_zero_rad must be finite");
         if (!(supported_mass_ > 0. && supported_mass_ <= 100.)
             || !(wheel_radius_ > .03 && wheel_radius_ < .10))
             throw std::invalid_argument("Invalid R4 supported mass or wheel radius");
@@ -131,6 +135,8 @@ public:
         register_output("/r4_classical/flat/swing", swing_output_, std::vector<double>(2));
         register_output("/r4_classical/flat/spin_active", spin_active_output_, false);
         register_output("/r4_classical/flat/yaw_rate_reference", yaw_rate_reference_output_, 0.);
+        register_output("/r4_classical/flat/roll_measured_rad", roll_measured_output_, 0.);
+        register_output("/r4_classical/flat/roll_corrected_rad", roll_corrected_output_, 0.);
         register_output("/r4_classical/flat/feedback", telemetry_, std::vector<double>(13));
     }
 
@@ -180,8 +186,10 @@ public:
         *yaw_rate_reference_output_ = spin_rate_ref_;
         const auto& left = feedback.sides[0].leg;
         const auto& right = feedback.sides[1].leg;
+        *roll_measured_output_ = feedback.roll_measured;
+        *roll_corrected_output_ = feedback.roll_corrected;
         *telemetry_ = {distance_, feedback.actual, speed_ref_, position_ref_, feedback.pitch,
-                       feedback.roll, feedback.yaw,
+                       feedback.roll_measured, feedback.yaw,
                        spin_active_ ? feedback.yaw : feedback.yaw_ref, length_ref_,
                        left.length, right.length, left.pose.pin_distance, right.pose.pin_distance};
     }
@@ -211,7 +219,8 @@ private:
 
         const Eigen::Matrix3d rotation = q.normalized().toRotationMatrix();
         f.pitch = std::atan2(g.x(), -g.z());
-        f.roll = std::atan2(-g.y(), -g.z());
+        f.roll_measured = std::atan2(-g.y(), -g.z());
+        f.roll_corrected = f.roll_measured - roll_zero_rad_;
         f.yaw = std::atan2(rotation(1, 0), rotation(0, 0));
         f.yaw_rate = omega_->z();
         f.yaw_ref = std::remainder(f.yaw + *gimbal_yaw_, tau);
@@ -270,14 +279,14 @@ private:
                           && right_stick_->cwiseAbs().maxCoeff() <= .05
                           && !keyboard_->w && !keyboard_->s && !keyboard_->a && !keyboard_->d;
         const bool upright = f.finite && std::abs(f.pitch) <= 45. * degree
-                           && std::abs(f.roll) <= 45. * degree;
+                           && std::abs(f.roll_corrected) <= 45. * degree;
         const bool flat = *mode_ == ChassisMode::AUTO || *mode_ == ChassisMode::STEP_DOWN;
         const bool spinning = state_ == active && *mode_ == ChassisMode::SPIN_FAST
             && spin_rate_.ready() && std::isfinite(*spin_rate_);
 
         const double capture_pitch_limit = preparing_now ? 30. * degree : 10. * degree;
         const bool capture_pose = neutral && std::abs(f.pitch) <= capture_pitch_limit
-            && std::abs(f.roll) <= 10. * degree && omega_->norm() <= .5 && std::abs(f.actual) <= .15;
+            && std::abs(f.roll_corrected) <= 10. * degree && omega_->norm() <= .5 && std::abs(f.actual) <= .15;
         const bool feedback_ok = f.vmc_valid && (*blockers_ & ~dm_enable_blockers) == 0;
         if (!calibrated_) {
             state_ = locked;
@@ -287,7 +296,7 @@ private:
             state_ = standby;
             preparation_ready_ = prepared_handoff_ = false;
         } else if (prepare_requested && (state_ == standby || in_preparation)) {
-            if (reset || !neutral || !flat || !feedback_ok || std::abs(f.roll) > 20. * degree
+            if (reset || !neutral || !flat || !feedback_ok || std::abs(f.roll_corrected) > 20. * degree
                 || !std::ranges::all_of(velocity_->begin(), velocity_->begin() + 4,
                                        [](double speed) { return std::abs(speed) <= 12.; })) {
                 state_ = fault;
@@ -379,7 +388,7 @@ private:
             / spring_ramp_ticks;
         const auto& dq = *velocity_;
         bool settled = preparation_pose(f) && std::abs(f.pitch) <= 10. * degree
-            && std::abs(f.roll) <= 10. * degree && std::abs(f.actual) <= .15 && omega_->norm() <= .5;
+            && std::abs(f.roll_corrected) <= 10. * degree && std::abs(f.actual) <= .15 && omega_->norm() <= .5;
         for (std::size_t side = 0; side < f.sides.size(); ++side) {
             const auto& leg = f.sides[side].leg;
             const std::size_t i = 2 * side;
@@ -450,8 +459,8 @@ private:
                                  min_length_reference, max_length_reference);
         const double radial = length_feedback_.force(length_ref_, mean_length(f), spin_active_);
         const double roll_force = spin_active_
-            ? std::clamp(1600. * f.roll, -80., 80.) + std::clamp(12. * omega_->x(), -50., 50.)
-            : 500. * f.roll + 30. * omega_->x();
+            ? std::clamp(1600. * f.roll_corrected, -80., 80.) + std::clamp(12. * omega_->x(), -50., 50.)
+            : 500. * f.roll_corrected + 30. * omega_->x();
         const double yaw_error = spin_active_ ? 0. : std::remainder(f.yaw - f.yaw_ref, tau);
         obs[0] = distance_ - position_ref_;
         obs[1] = f.actual - speed_ref_;
@@ -494,7 +503,7 @@ private:
     const std::array<double, 4> offsets_;
     const r4_vmc::Calibration springs_;
     const r4_vmc::WheelMap wheel_map_;
-    const double supported_mass_, wheel_radius_;
+    const double supported_mass_, wheel_radius_, roll_zero_rad_;
     R4ClassicalDriveState state_ = R4ClassicalDriveState::locked;
     int arming_ticks_{}, engage_ticks_{}, preparation_ticks_{}, preparation_settled_ticks_{};
     bool preparation_ready_ = false, prepared_handoff_ = false;
@@ -520,7 +529,7 @@ private:
     OutputInterface<int> state_output_;
     OutputInterface<double> engage_;
     OutputInterface<bool> valid_, vmc_valid_, preparation_ready_output_, spin_active_output_;
-    OutputInterface<double> yaw_rate_reference_output_;
+    OutputInterface<double> yaw_rate_reference_output_, roll_measured_output_, roll_corrected_output_;
     OutputInterface<wheel_leg::LegVector> preparation_effort_;
     OutputInterface<std::vector<double>> swing_output_;
     OutputInterface<std::vector<double>> observation_, telemetry_;
