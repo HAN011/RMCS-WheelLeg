@@ -17,6 +17,7 @@ public:
     R4ClassicalTorqueGate() {
         register_input("/r4_classical/flat/state", state_);
         register_input("/r4_classical/flat/engage", engage_);
+        register_input("/r4_classical/flat/preparation_effort", preparation_effort_, false);
         register_input("/r4_classical/model_effort_valid", effort_valid_);
         register_input("/r4_classical/raw_effort", model_effort_);
         register_output("/r4_classical/flat/drive_active", active_, false);
@@ -37,6 +38,10 @@ public:
 
         const bool drive_active = state == active && !inference_fault_;
         *active_ = drive_active;
+        const wheel_leg::LegVector preparation =
+            preparation_effort_.ready() ? *preparation_effort_ : wheel_leg::LegVector{};
+        const bool preparation_active = state == preparing
+            && std::ranges::all_of(preparation, [](double torque) { return std::isfinite(torque); });
         wheel_leg::JointVector model{};
         if (drive_active) {
             // Raw effort is in actuator order (LH, LK, LW, RH, RK, RW).
@@ -45,10 +50,15 @@ public:
                 const double limit = i < 4 ? 30. : 4.5;
                 model[i] = *engage_ * std::clamp(model[i], -limit, limit);
             }
+            for (std::size_t i = 0; i < preparation.size(); ++i)
+                model[i] += (1. - *engage_) * preparation[i];
+        } else if (preparation_active) {
+            std::ranges::copy(preparation, model.begin());
         }
         const auto api = wheel_leg::motor_torque(model);
         for (std::size_t i = 0; i < commands_.size(); ++i)
-            *commands_[i] = drive_active || (state == arming && !inference_fault_)
+            *commands_[i] = drive_active || preparation_active
+                || ((state == arming || state == preparation_arming) && !inference_fault_)
                 ? api[i] : (i < 4 ? nan : 0.);
     }
 
@@ -59,6 +69,7 @@ private:
     InputInterface<double> engage_;
     InputInterface<bool> effort_valid_;
     InputInterface<std::vector<double>> model_effort_;
+    InputInterface<wheel_leg::LegVector> preparation_effort_;
     OutputInterface<bool> active_;
     std::array<OutputInterface<double>, 6> commands_;
 };

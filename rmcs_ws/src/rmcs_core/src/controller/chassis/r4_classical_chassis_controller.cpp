@@ -29,6 +29,11 @@ constexpr double dt = .001;
 constexpr double tau = 2. * std::numbers::pi;
 constexpr double degree = std::numbers::pi / 180.;
 constexpr double min_length = .20, max_length = .30;
+constexpr double preparation_length_rate = .035;
+constexpr double preparation_swing_rate = .35;
+constexpr int spring_ramp_ticks = 5;
+constexpr int preparation_ramp_ticks = 300;
+constexpr int handoff_ramp_ticks = 250;
 constexpr std::array wheel_forward_signs{1., -1.};
 constexpr int dm_enable_blockers = 0x780;
 
@@ -74,6 +79,7 @@ public:
     R4ClassicalChassisController()
         : Node{get_component_name(), node::options()}
         , calibrated_{get_parameter_or<bool>("calibration_confirmed", false)}
+        , vmc_preparation_{get_parameter_or<bool>("vmc_preparation", false)}
         , offsets_{calibration_array<4>("leg_encoder_offset_correction_rad", 0., -.5, .5)}
         , springs_{calibration_array<2>("spring_full_extension_m", .232, .20, .25),
                    calibration_array<2>("spring_force_scale", 1., .5, 1.5)}
@@ -110,6 +116,9 @@ public:
         register_output("/r4_classical/flat/state", state_output_, static_cast<int>(state_));
         register_output("/r4_classical/flat/engage", engage_, 0.);
         register_output("/r4_classical/flat/vmc_valid", vmc_valid_, false);
+        register_output("/r4_classical/flat/preparation_effort", preparation_effort_, wheel_leg::LegVector{});
+        register_output("/r4_classical/flat/preparation_ready", preparation_ready_output_, false);
+        register_output("/r4_classical/flat/swing", swing_output_, std::vector<double>(2));
         register_output("/r4_classical/flat/feedback", telemetry_, std::vector<double>(13));
     }
 
@@ -126,9 +135,20 @@ public:
         *state_output_ = static_cast<int>(state_);
         *vmc_valid_ = feedback.vmc_valid;
         *engage_ = 0.;
+        if (state_ == R4ClassicalDriveState::preparing)
+            update_preparation(feedback);
+        else if (!*valid_)
+            preparation_torque_.fill(0.);
+        *preparation_effort_ = preparation_torque_;
+        *preparation_ready_output_ = state_ == R4ClassicalDriveState::preparing && preparation_ready_;
+        for (std::size_t side = 0; side < feedback.sides.size(); ++side)
+            (*swing_output_)[side] = feedback.vmc_valid ? feedback.sides[side].leg.swing
+                : std::numeric_limits<double>::quiet_NaN();
         if (*valid_) {
             update_observation(feedback);
-            *engage_ = std::min(++engage_ticks_, 25) / 25.;
+            const int ticks = prepared_handoff_ ? handoff_ramp_ticks : 25;
+            engage_ticks_ = std::min(engage_ticks_ + 1, ticks);
+            *engage_ = static_cast<double>(engage_ticks_) / ticks;
         } else if (state_ == R4ClassicalDriveState::locked) {
             // Make passive odometry available for direction checks with calibration locked.
             const bool fresh = feedback.vmc_valid && (*blockers_ & ~dm_enable_blockers) == 0;
@@ -223,19 +243,53 @@ private:
         const bool down = left == Switch::DOWN && right == Switch::DOWN;
         const bool switch_transition = (left == Switch::DOWN && right == Switch::MIDDLE)
                                     || (right == Switch::DOWN && left == Switch::MIDDLE);
-        const bool neutral = left_stick_->cwiseAbs().maxCoeff() <= .05
+        const bool prepare_requested = vmc_preparation_ && left == Switch::MIDDLE && right == Switch::DOWN;
+        const bool preparing_now = state_ == preparing;
+        const bool in_preparation = preparing_now || state_ == preparation_arming;
+        const bool neutral = left_stick_->allFinite() && right_stick_->allFinite()
+                          && left_stick_->cwiseAbs().maxCoeff() <= .05
                           && right_stick_->cwiseAbs().maxCoeff() <= .05
                           && !keyboard_->w && !keyboard_->s && !keyboard_->a && !keyboard_->d;
         const bool upright = f.finite && std::abs(f.pitch) <= 45. * degree
                            && std::abs(f.roll) <= 45. * degree;
         const bool flat = *mode_ == ChassisMode::AUTO || *mode_ == ChassisMode::STEP_DOWN;
 
+        const bool capture_pose = neutral && std::abs(f.pitch) <= 10. * degree
+            && std::abs(f.roll) <= 10. * degree && omega_->norm() <= .5 && std::abs(f.actual) <= .15;
+        const bool feedback_ok = f.vmc_valid && (*blockers_ & ~dm_enable_blockers) == 0;
         if (!calibrated_) {
             state_ = locked;
         } else if (!*remote_fresh_) {
             state_ = fault;
         } else if (down) {
             state_ = standby;
+            preparation_ready_ = prepared_handoff_ = false;
+        } else if (prepare_requested && (state_ == standby || in_preparation)) {
+            if (reset || !neutral || !flat || !feedback_ok || std::abs(f.pitch) > 20. * degree
+                || std::abs(f.roll) > 20. * degree
+                || !std::ranges::all_of(velocity_->begin(), velocity_->begin() + 4,
+                                       [](double speed) { return std::abs(speed) <= 12.; })) {
+                state_ = fault;
+            } else if (preparing_now) {
+                if (!*ready_ || *blockers_ != 0)
+                    state_ = fault;
+            } else {
+                if (state_ == standby)
+                    arming_ticks_ = 0;
+                if (++arming_ticks_ > 150) {
+                    state_ = fault;
+                } else if (*ready_ && *blockers_ == 0) {
+                    for (std::size_t side = 0; side < f.sides.size(); ++side) {
+                        preparation_length_ref_[side] = f.sides[side].leg.length;
+                        preparation_swing_ref_[side] = f.sides[side].leg.swing;
+                    }
+                    preparation_ticks_ = preparation_settled_ticks_ = 0;
+                    preparation_ready_ = false;
+                    state_ = preparing;
+                } else {
+                    state_ = preparation_arming;
+                }
+            }
         } else if (state_ == standby && switch_transition) {
             return;
         } else if (reset || !middle || !*enabled_ || *stop_ || !flat || !upright || !f.vmc_valid
@@ -246,30 +300,84 @@ private:
         } else if (state_ == active) {
             if (!*ready_ || *blockers_ != 0)
                 state_ = fault;
+        } else if (in_preparation) {
+            if (preparing_now && preparation_ready_ && preparation_pose(f) && capture_pose
+                && *ready_ && *blockers_ == 0) {
+                activate(f, true);
+            } else {
+                state_ = fault;
+            }
         } else if (state_ == standby || state_ == arming) {
             if (state_ == standby)
                 arming_ticks_ = 0;
-            const bool capture_ok = neutral && std::abs(f.pitch) <= 10. * degree
-                && std::abs(f.roll) <= 10. * degree && omega_->norm() <= .5
-                && std::abs(f.actual) <= .15
-                && std::ranges::all_of(f.sides, [](const Side& side) {
-                    return std::abs(side.leg.swing) <= 80. * degree;
+            const bool capture_ok = capture_pose && std::ranges::all_of(f.sides, [this](const Side& side) {
+                    return vmc_preparation_
+                        ? std::abs(side.leg.swing) <= 15. * degree && side.leg.length <= .315
+                        : std::abs(side.leg.swing) <= 80. * degree;
                 });
             if (!capture_ok || ++arming_ticks_ > 150) {
                 state_ = fault;
             } else if (*ready_ && *blockers_ == 0) {
-                state_ = active;
-                engage_ticks_ = 0;
-                distance_ = speed_ref_ = position_ref_ = 0.;
-                const double length = mean_length(f);
-                length_ref_ = std::clamp(length, min_length, max_length);
-                length_feedback_.reset(length);
-                previous_ = f;
-                previous_wheel_ = {(*position_)[4], (*position_)[5]};
+                activate(f, false);
             } else {
                 state_ = arming;
             }
         }
+    }
+
+    void activate(const Feedback& f, bool prepared) {
+        state_ = R4ClassicalDriveState::active;
+        prepared_handoff_ = prepared;
+        engage_ticks_ = 0;
+        distance_ = speed_ref_ = position_ref_ = 0.;
+        const double length = mean_length(f);
+        length_ref_ = std::clamp(length, min_length, max_length);
+        length_feedback_.reset(length);
+        previous_ = f;
+        previous_wheel_ = {(*position_)[4], (*position_)[5]};
+    }
+
+    static bool preparation_pose(const Feedback& f) {
+        return std::ranges::all_of(f.sides, [](const Side& side) {
+            return std::abs(side.leg.length - max_length) <= .015
+                && std::abs(side.leg.swing) <= 10. * degree;
+        });
+    }
+
+    void update_preparation(const Feedback& f) {
+        preparation_ticks_ = std::min(preparation_ticks_ + 1, preparation_ramp_ticks);
+        const double engage = static_cast<double>(preparation_ticks_) / preparation_ramp_ticks;
+        // Counter the gas spring before it can push a nearly extended leg past the map boundary.
+        const double spring_engage = static_cast<double>(std::min(preparation_ticks_, spring_ramp_ticks))
+            / spring_ramp_ticks;
+        const auto& dq = *velocity_;
+        bool settled = preparation_pose(f) && std::abs(f.pitch) <= 10. * degree
+            && std::abs(f.roll) <= 10. * degree && std::abs(f.actual) <= .15 && omega_->norm() <= .5;
+        for (std::size_t side = 0; side < f.sides.size(); ++side) {
+            const auto& leg = f.sides[side].leg;
+            const std::size_t i = 2 * side;
+            auto& length = preparation_length_ref_[side];
+            auto& swing = preparation_swing_ref_[side];
+            length += std::clamp(max_length - length, -dt * preparation_length_rate,
+                                 dt * preparation_length_rate);
+            swing += std::clamp(-swing, -dt * preparation_swing_rate, dt * preparation_swing_rate);
+            const double length_rate = leg.length_jac[0] * dq[i] + leg.length_jac[1] * dq[i + 1];
+            const double swing_rate = leg.swing_jac[0] * dq[i] + leg.swing_jac[1] * dq[i + 1];
+            const double radial = 5000. * (length - leg.length) - 128. * length_rate;
+            const double angular = 75. * (swing - leg.swing) - 3. * swing_rate;
+            for (std::size_t j = 0; j < 2; ++j) {
+                // The length reference starts at the measured pose and is rate limited.
+                const double radial_torque = leg.spring_torque[j] + leg.length_jac[j] * radial;
+                const double swing_torque = leg.swing_jac[j] * angular;
+                preparation_torque_[i + j] = std::clamp(
+                    spring_engage * std::clamp(radial_torque, -20., 20.) + engage * swing_torque,
+                    -20., 20.);
+            }
+            settled = settled && std::abs(length - max_length) <= .001 && std::abs(swing) <= degree
+                && std::abs(length_rate) <= .04 && std::abs(swing_rate) <= .25;
+        }
+        preparation_settled_ticks_ = settled ? std::min(preparation_settled_ticks_ + 1, 100) : 0;
+        preparation_ready_ = preparation_settled_ticks_ == 100;
     }
 
     static double mean_length(const Feedback& f) {
@@ -337,13 +445,16 @@ private:
         obs[39] = 1.;
     }
 
-    const bool calibrated_;
+    const bool calibrated_, vmc_preparation_;
     const std::array<double, 4> offsets_;
     const r4_vmc::Calibration springs_;
     const r4_vmc::WheelMap wheel_map_;
     const double supported_mass_, wheel_radius_;
     R4ClassicalDriveState state_ = R4ClassicalDriveState::locked;
-    int arming_ticks_{}, engage_ticks_{};
+    int arming_ticks_{}, engage_ticks_{}, preparation_ticks_{}, preparation_settled_ticks_{};
+    bool preparation_ready_ = false, prepared_handoff_ = false;
+    std::array<double, 2> preparation_length_ref_{}, preparation_swing_ref_{};
+    wheel_leg::LegVector preparation_torque_{};
     bool locked_odometry_ready_ = false;
     std::size_t last_reset_{};
     double distance_{}, position_ref_{}, speed_ref_{}, length_ref_{};
@@ -363,7 +474,9 @@ private:
     InputInterface<std::size_t> reset_count_;
     OutputInterface<int> state_output_;
     OutputInterface<double> engage_;
-    OutputInterface<bool> valid_, vmc_valid_;
+    OutputInterface<bool> valid_, vmc_valid_, preparation_ready_output_;
+    OutputInterface<wheel_leg::LegVector> preparation_effort_;
+    OutputInterface<std::vector<double>> swing_output_;
     OutputInterface<std::vector<double>> observation_, telemetry_;
 };
 
