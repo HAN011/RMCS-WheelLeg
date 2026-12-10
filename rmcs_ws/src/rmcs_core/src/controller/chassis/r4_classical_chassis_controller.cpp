@@ -28,8 +28,9 @@ namespace {
 constexpr double dt = .001;
 constexpr double tau = 2. * std::numbers::pi;
 constexpr double degree = std::numbers::pi / 180.;
-constexpr double min_length = .20, max_length = .30;
+constexpr double min_length_reference = .15, max_length_reference = .30;
 constexpr double preparation_length_target = .18;
+static_assert(preparation_length_target >= min_length_reference);
 constexpr double preparation_length_rate = .020;
 constexpr double preparation_swing_rate = .20;
 constexpr double preparation_torque_limit = 35.;
@@ -281,7 +282,8 @@ private:
                     state_ = fault;
                 } else if (*ready_ && *blockers_ == 0) {
                     for (std::size_t side = 0; side < f.sides.size(); ++side) {
-                        preparation_length_ref_[side] = f.sides[side].leg.length;
+                        preparation_length_ref_[side] = std::max(
+                            f.sides[side].leg.length, min_length_reference);
                         preparation_swing_ref_[side] = f.sides[side].leg.swing;
                     }
                     preparation_ticks_ = preparation_settled_ticks_ = 0;
@@ -329,7 +331,7 @@ private:
         engage_ticks_ = 0;
         distance_ = speed_ref_ = position_ref_ = 0.;
         const double length = mean_length(f);
-        length_ref_ = std::clamp(length, min_length, max_length);
+        length_ref_ = std::clamp(length, min_length_reference, max_length_reference);
         length_feedback_.reset(length);
         previous_ = f;
         previous_wheel_ = {(*position_)[4], (*position_)[5]};
@@ -413,7 +415,8 @@ private:
         const double new_speed = speed_ref_ + std::clamp(target_speed - speed_ref_, -.30 * dt, .30 * dt);
         position_ref_ += std::midpoint(speed_ref_, new_speed) * dt;
         speed_ref_ = new_speed;
-        length_ref_ = std::clamp(length_ref_ + std::clamp(*lift_, -.04, .04) * dt, min_length, max_length);
+        length_ref_ = std::clamp(length_ref_ + std::clamp(*lift_, -.04, .04) * dt,
+                                 min_length_reference, max_length_reference);
         const double radial = length_feedback_.force(length_ref_, mean_length(f));
         const double roll_force = 105. * f.roll + 9. * omega_->x();
         const double yaw_error = std::remainder(f.yaw - f.yaw_ref, tau);
