@@ -38,6 +38,8 @@ constexpr int spring_ramp_ticks = 5;
 constexpr int preparation_ramp_ticks = 300;
 constexpr std::array wheel_forward_signs{1., -1.};
 constexpr int dm_enable_blockers = 0x780;
+constexpr double max_forward_speed = 2., max_forward_acceleration = .60;
+constexpr double spin_stop_rate = .15;
 
 struct LengthFeedback {
     void reset(double length) {
@@ -45,7 +47,7 @@ struct LengthFeedback {
         state1 = state2 = length / 4.;
     }
 
-    double force(double reference, double length) {
+    double force(double reference, double length, bool spinning) {
         const double state =
             .0674552738890719 * length + 1.1429805025399 * state1 - .412801598096189 * state2;
         const double filtered = state + 2. * state1 + state2;
@@ -53,8 +55,13 @@ struct LengthFeedback {
         previous = filtered;
         state2 = state1;
         state1 = state;
-        return std::clamp(150. * (std::clamp(10. * (reference - filtered), -1.5, 1.5) - rate),
-                          -500., 500.);
+        const double length_gain = spinning ? 6. : 10.;
+        const double rate_gain = spinning ? 75. : 150.;
+        const double rate_limit = spinning ? 6. : 1.5;
+        const double force_limit = spinning ? 400. : 500.;
+        const double rate_reference =
+            std::clamp(length_gain * (reference - filtered), -rate_limit, rate_limit);
+        return std::clamp(rate_gain * (rate_reference - rate), -force_limit, force_limit);
     }
 
     double previous{}, state1{}, state2{};
@@ -107,6 +114,7 @@ public:
         register_input("/r4_classical/remote/emergency_stop", stop_);
         register_input("/r4_classical/remote/forward_mps", forward_);
         register_input("/r4_classical/remote/leg_length_rate_mps", lift_);
+        register_input("/r4_classical/remote/spin_rate_radps", spin_rate_, false);
         register_input("/chassis/control_mode", mode_);
         register_input("/chassis/reset_count", reset_count_);
         register_input("/wheel_leg/control_ready", ready_);
@@ -121,6 +129,8 @@ public:
         register_output("/r4_classical/flat/preparation_effort", preparation_effort_, wheel_leg::LegVector{});
         register_output("/r4_classical/flat/preparation_ready", preparation_ready_output_, false);
         register_output("/r4_classical/flat/swing", swing_output_, std::vector<double>(2));
+        register_output("/r4_classical/flat/spin_active", spin_active_output_, false);
+        register_output("/r4_classical/flat/yaw_rate_reference", yaw_rate_reference_output_, 0.);
         register_output("/r4_classical/flat/feedback", telemetry_, std::vector<double>(13));
     }
 
@@ -162,10 +172,17 @@ public:
                 previous_ = feedback;
             locked_odometry_ready_ = fresh;
         }
+        if (!*valid_) {
+            spin_active_ = false;
+            spin_rate_ref_ = 0.;
+        }
+        *spin_active_output_ = spin_active_;
+        *yaw_rate_reference_output_ = spin_rate_ref_;
         const auto& left = feedback.sides[0].leg;
         const auto& right = feedback.sides[1].leg;
         *telemetry_ = {distance_, feedback.actual, speed_ref_, position_ref_, feedback.pitch,
-                       feedback.roll, feedback.yaw, feedback.yaw_ref, length_ref_,
+                       feedback.roll, feedback.yaw,
+                       spin_active_ ? feedback.yaw : feedback.yaw_ref, length_ref_,
                        left.length, right.length, left.pose.pin_distance, right.pose.pin_distance};
     }
 
@@ -255,6 +272,8 @@ private:
         const bool upright = f.finite && std::abs(f.pitch) <= 45. * degree
                            && std::abs(f.roll) <= 45. * degree;
         const bool flat = *mode_ == ChassisMode::AUTO || *mode_ == ChassisMode::STEP_DOWN;
+        const bool spinning = state_ == active && *mode_ == ChassisMode::SPIN_FAST
+            && spin_rate_.ready() && std::isfinite(*spin_rate_);
 
         const double capture_pitch_limit = preparing_now ? 30. * degree : 10. * degree;
         const bool capture_pose = neutral && std::abs(f.pitch) <= capture_pitch_limit
@@ -295,7 +314,7 @@ private:
             }
         } else if (state_ == standby && switch_transition) {
             return;
-        } else if (reset || !middle || !*enabled_ || *stop_ || !flat || !upright || !f.vmc_valid
+        } else if (reset || !middle || !*enabled_ || *stop_ || !(flat || spinning) || !upright || !f.vmc_valid
                    || (*blockers_ & ~dm_enable_blockers) != 0
                    || !left_stick_->allFinite() || !right_stick_->allFinite()
                    || !std::isfinite(*forward_) || !std::isfinite(*lift_)) {
@@ -411,19 +430,33 @@ private:
     void update_observation(const Feedback& f) {
         auto& obs = *observation_;
         update_distance(f);
-        const double target_speed = std::clamp(*forward_, -.30, .30);
-        const double new_speed = speed_ref_ + std::clamp(target_speed - speed_ref_, -.30 * dt, .30 * dt);
+        const bool spin_requested = *mode_ == rmcs_msgs::ChassisMode::SPIN_FAST;
+        const double spin_target = spin_requested ? *spin_rate_ : 0.;
+        spin_rate_ref_ = std::lerp(spin_rate_ref_, spin_target, spin_requested ? .001 : .002);
+        // Keep the spin schedule during braking, until both the command and chassis turn slowly.
+        spin_active_ = spin_requested || (spin_active_
+            && (std::abs(spin_rate_ref_) > spin_stop_rate || std::abs(f.yaw_rate) > spin_stop_rate));
+        if (!spin_active_)
+            spin_rate_ref_ = 0.;
+        const double target_speed = spin_active_ ? 0. :
+            std::clamp(*forward_, -max_forward_speed, max_forward_speed);
+        const double new_speed = speed_ref_ + std::clamp(
+            target_speed - speed_ref_, -max_forward_acceleration * dt, max_forward_acceleration * dt);
         position_ref_ += std::midpoint(speed_ref_, new_speed) * dt;
+        if (spin_active_)
+            position_ref_ = std::clamp(position_ref_, distance_ - .25, distance_ + .25);
         speed_ref_ = new_speed;
         length_ref_ = std::clamp(length_ref_ + std::clamp(*lift_, -.04, .04) * dt,
                                  min_length_reference, max_length_reference);
-        const double radial = length_feedback_.force(length_ref_, mean_length(f));
-        const double roll_force = 500. * f.roll + 30. * omega_->x();
-        const double yaw_error = std::remainder(f.yaw - f.yaw_ref, tau);
+        const double radial = length_feedback_.force(length_ref_, mean_length(f), spin_active_);
+        const double roll_force = spin_active_
+            ? std::clamp(1600. * f.roll, -80., 80.) + std::clamp(12. * omega_->x(), -50., 50.)
+            : 500. * f.roll + 30. * omega_->x();
+        const double yaw_error = spin_active_ ? 0. : std::remainder(f.yaw - f.yaw_ref, tau);
         obs[0] = distance_ - position_ref_;
         obs[1] = f.actual - speed_ref_;
         obs[2] = std::clamp(yaw_error, -1.5, 1.5);
-        obs[3] = f.yaw_rate;
+        obs[3] = f.yaw_rate - spin_rate_ref_;
         obs[8] = f.pitch;
         obs[9] = omega_->y();
         for (std::size_t side = 0; side < f.sides.size(); ++side) {
@@ -452,7 +485,8 @@ private:
         }
         obs[26] = std::clamp(360. * split_error + .005 * split_rate, -10., 10.);
         previous_ = f;
-        // Slots 31–38 are zero for the normal schedule, with no wheel override.
+        // The effort model ABI uses schedule 2 for spin and 0 for normal control.
+        obs[33] = spin_active_ ? 2. : 0.;
         obs[39] = 1.;
     }
 
@@ -466,13 +500,13 @@ private:
     bool preparation_ready_ = false, prepared_handoff_ = false;
     std::array<double, 2> preparation_length_ref_{}, preparation_swing_ref_{};
     wheel_leg::LegVector preparation_torque_{};
-    bool locked_odometry_ready_ = false;
+    bool locked_odometry_ready_ = false, spin_active_ = false;
     std::size_t last_reset_{};
-    double distance_{}, position_ref_{}, speed_ref_{}, length_ref_{};
+    double distance_{}, position_ref_{}, speed_ref_{}, length_ref_{}, spin_rate_ref_{};
     Feedback previous_;
     std::array<double, 2> previous_wheel_{};
     LengthFeedback length_feedback_;
-    InputInterface<double> rate_, gimbal_yaw_, forward_, lift_;
+    InputInterface<double> rate_, gimbal_yaw_, forward_, lift_, spin_rate_;
     InputInterface<wheel_leg::JointVector> position_, velocity_;
     InputInterface<Eigen::Vector3d> gravity_, omega_;
     InputInterface<Eigen::Quaterniond> orientation_;
@@ -485,7 +519,8 @@ private:
     InputInterface<std::size_t> reset_count_;
     OutputInterface<int> state_output_;
     OutputInterface<double> engage_;
-    OutputInterface<bool> valid_, vmc_valid_, preparation_ready_output_;
+    OutputInterface<bool> valid_, vmc_valid_, preparation_ready_output_, spin_active_output_;
+    OutputInterface<double> yaw_rate_reference_output_;
     OutputInterface<wheel_leg::LegVector> preparation_effort_;
     OutputInterface<std::vector<double>> swing_output_;
     OutputInterface<std::vector<double>> observation_, telemetry_;

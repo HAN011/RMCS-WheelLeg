@@ -27,6 +27,7 @@ public:
         : Node{get_component_name(), node::options()} {
         classical_remote_ = get_parameter_or<bool>("classical_remote", false);
         flat_classical_only_ = get_parameter_or<bool>("flat_classical_only", false);
+        classical_spin_enabled_ = get_parameter_or<bool>("classical_spin_enabled", false);
         node::param("vx_max", vx_max_);
         node::param("spin_yaw_rate", spin_yaw_rate_);
         node::param("yaw_stick_rate", yaw_stick_rate_);
@@ -138,6 +139,24 @@ private:
     void update_mode(rmcs_msgs::Switch left, rmcs_msgs::Switch right) {
         using rmcs_msgs::ChassisMode;
         using rmcs_msgs::Switch;
+
+        if (flat_classical_only_ && classical_remote_ && classical_spin_enabled_) {
+            // Both switches remain in the LQR position; right-down is reserved for VMC.
+            if (left == Switch::MIDDLE && right == Switch::MIDDLE
+                && last_switch_left_ == Switch::MIDDLE && last_switch_right_ == Switch::MIDDLE
+                && !last_keyboard_.c && keyboard_->c) {
+                if (*control_mode_ == ChassisMode::SPIN_FAST) {
+                    *control_mode_ = mode_before_classical_spin_;
+                } else {
+                    mode_before_classical_spin_ = *control_mode_;
+                    *control_mode_ = ChassisMode::SPIN_FAST;
+                }
+                following_velocity_controller_.reset();
+                return;
+            }
+            if (*control_mode_ == ChassisMode::SPIN_FAST)
+                return;
+        }
 
         const bool spin_edge =
             left != Switch::DOWN && last_switch_right_ == Switch::MIDDLE && right == Switch::DOWN;
@@ -273,7 +292,8 @@ private:
     double height_min_, height_max_, nominal_height_, height_rate_;
 
     double manual_gimbal_yaw_rate_ = 0., leg_length_rate_ = 0.;
-    bool classical_remote_ = false, flat_classical_only_ = false;
+    bool classical_remote_ = false, flat_classical_only_ = false, classical_spin_enabled_ = false;
+    rmcs_msgs::ChassisMode mode_before_classical_spin_ = rmcs_msgs::ChassisMode::AUTO;
     bool armed_ = false, was_armed_ = false, disarm_pending_ = false, resetting_ = false;
     bool spin_forward_ = true;
     int height_preset_ = 0;

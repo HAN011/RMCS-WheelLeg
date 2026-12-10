@@ -41,8 +41,9 @@ wheel_leg_chassis_controller:
     height_rate: 0.3
     classical_remote: true
     flat_classical_only: true
-    vx_max: 0.30
-    spin_yaw_rate: 9.42477796076938
+    vx_max: 2.0
+    classical_spin_enabled: true
+    spin_yaw_rate: 3.141592653589793
     yaw_stick_rate: 0.35
     manual_gimbal_yaw_rate_radps: 0.70
     leg_length_rate_mps: 0.04
@@ -140,6 +141,8 @@ flat_mirror:
         drive_active: /r4_classical/flat/drive_active
         vmc_valid: /r4_classical/flat/vmc_valid
         preparation_ready: /r4_classical/flat/preparation_ready
+        spin_active: /r4_classical/flat/spin_active
+        yaw_rate_reference: /r4_classical/flat/yaw_rate_reference
         swing: /r4_classical/flat/swing
       gimbal:
         yaw: /gimbal/yaw/angle
@@ -167,6 +170,8 @@ value_collector:
       - /r4_classical/flat/engage
       - /r4_classical/flat/vmc_valid
       - /r4_classical/flat/preparation_ready
+      - /r4_classical/flat/spin_active
+      - /r4_classical/flat/yaw_rate_reference
       - /r4_classical/flat/swing
       - /r4_classical/flat/feedback
       - /r4_classical/observation_valid
