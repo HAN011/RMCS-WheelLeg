@@ -257,7 +257,8 @@ private:
                            && std::abs(f.roll) <= 45. * degree;
         const bool flat = *mode_ == ChassisMode::AUTO || *mode_ == ChassisMode::STEP_DOWN;
 
-        const bool capture_pose = neutral && std::abs(f.pitch) <= 10. * degree
+        const double capture_pitch_limit = preparing_now ? 30. * degree : 10. * degree;
+        const bool capture_pose = neutral && std::abs(f.pitch) <= capture_pitch_limit
             && std::abs(f.roll) <= 10. * degree && omega_->norm() <= .5 && std::abs(f.actual) <= .15;
         const bool feedback_ok = f.vmc_valid && (*blockers_ & ~dm_enable_blockers) == 0;
         if (!calibrated_) {
