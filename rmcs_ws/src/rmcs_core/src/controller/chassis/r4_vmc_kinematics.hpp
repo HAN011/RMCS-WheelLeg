@@ -113,10 +113,9 @@ inline bool measure(std::size_t side, std::array<double, 2> q, const Calibration
     leg.swing = std::atan2(pose.wheel.x, -pose.wheel.z);
     const double compression = cal.full_extension_m[side] - pose.pin_distance;
     const double maximum_measured_length = wheel_map ? .375 : .345;
-    const double minimum_measured_length = wheel_map ? .150 : .175;
     const double maximum_compression = wheel_map ? .075 : .072;
-    if (leg.length < minimum_measured_length || leg.length > maximum_measured_length
-        || (!wheel_map && std::abs(leg.swing) > hard_swing)
+    if (leg.length <= 0. || leg.length > maximum_measured_length
+        || (!wheel_map && (leg.length < .175 || std::abs(leg.swing) > hard_swing))
         || compression < -.001 || compression > maximum_compression)
         return false;
 
