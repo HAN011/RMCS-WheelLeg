@@ -418,7 +418,7 @@ private:
         length_ref_ = std::clamp(length_ref_ + std::clamp(*lift_, -.04, .04) * dt,
                                  min_length_reference, max_length_reference);
         const double radial = length_feedback_.force(length_ref_, mean_length(f));
-        const double roll_force = 105. * f.roll + 9. * omega_->x();
+        const double roll_force = 500. * f.roll + 30. * omega_->x();
         const double yaw_error = std::remainder(f.yaw - f.yaw_ref, tau);
         obs[0] = distance_ - position_ref_;
         obs[1] = f.actual - speed_ref_;
