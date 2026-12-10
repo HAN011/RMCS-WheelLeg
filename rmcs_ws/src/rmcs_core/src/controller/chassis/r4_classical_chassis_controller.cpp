@@ -36,7 +36,6 @@ constexpr double preparation_swing_rate = .20;
 constexpr double preparation_torque_limit = 35.;
 constexpr int spring_ramp_ticks = 5;
 constexpr int preparation_ramp_ticks = 300;
-constexpr int handoff_ramp_ticks = 250;
 constexpr std::array wheel_forward_signs{1., -1.};
 constexpr int dm_enable_blockers = 0x780;
 
@@ -149,7 +148,7 @@ public:
                 : std::numeric_limits<double>::quiet_NaN();
         if (*valid_) {
             update_observation(feedback);
-            const int ticks = prepared_handoff_ ? handoff_ramp_ticks : 25;
+            const int ticks = prepared_handoff_ ? 1 : 25;
             engage_ticks_ = std::min(engage_ticks_ + 1, ticks);
             *engage_ = static_cast<double>(engage_ticks_) / ticks;
         } else if (state_ == R4ClassicalDriveState::locked) {

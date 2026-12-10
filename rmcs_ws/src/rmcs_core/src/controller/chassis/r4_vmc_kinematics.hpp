@@ -113,13 +113,16 @@ inline bool measure(std::size_t side, std::array<double, 2> q, const Calibration
     leg.swing = std::atan2(pose.wheel.x, -pose.wheel.z);
     const double compression = cal.full_extension_m[side] - pose.pin_distance;
     const double maximum_measured_length = wheel_map ? .375 : .345;
-    const double maximum_compression = wheel_map ? .065 : .072;
+    constexpr double maximum_compensated_compression = .072;
+    const double maximum_compression = wheel_map ? .085 : maximum_compensated_compression;
     if (leg.length <= 0. || leg.length > maximum_measured_length
         || (!wheel_map && (leg.length < .175 || std::abs(leg.swing) > hard_swing))
         || compression < -.001 || compression > maximum_compression)
         return false;
 
-    const double u = std::clamp(compression / kSpringStroke, 0., 1.);
+    const double compensated_compression =
+        std::clamp(compression, 0., maximum_compensated_compression);
+    const double u = compensated_compression / kSpringStroke;
     const auto& k = kSpringCoefficients;
     leg.spring_force = cal.force_scale[side] * (((k[3] * u + k[2]) * u + k[1]) * u + k[0]);
     for (std::size_t i = 0; i < 2; ++i) {
