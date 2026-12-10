@@ -253,7 +253,7 @@ private:
                 && std::abs(f.roll) <= 10. * degree && omega_->norm() <= .5
                 && std::abs(f.actual) <= .15
                 && std::ranges::all_of(f.sides, [](const Side& side) {
-                    return std::abs(side.leg.swing) <= 15. * degree;
+                    return std::abs(side.leg.swing) <= 80. * degree;
                 });
             if (!capture_ok || ++arming_ticks_ > 150) {
                 state_ = fault;
