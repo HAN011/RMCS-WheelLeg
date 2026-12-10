@@ -266,8 +266,7 @@ private:
             state_ = standby;
             preparation_ready_ = prepared_handoff_ = false;
         } else if (prepare_requested && (state_ == standby || in_preparation)) {
-            if (reset || !neutral || !flat || !feedback_ok || std::abs(f.pitch) > 20. * degree
-                || std::abs(f.roll) > 20. * degree
+            if (reset || !neutral || !flat || !feedback_ok || std::abs(f.roll) > 20. * degree
                 || !std::ranges::all_of(velocity_->begin(), velocity_->begin() + 4,
                                        [](double speed) { return std::abs(speed) <= 12.; })) {
                 state_ = fault;
