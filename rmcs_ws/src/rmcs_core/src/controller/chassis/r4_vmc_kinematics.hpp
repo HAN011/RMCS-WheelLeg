@@ -6,6 +6,7 @@
 #include <numbers>
 
 #include "r4_vmc_geometry.hpp"
+#include "r4_vmc_wheel_map.hpp"
 
 namespace rmcs_core::controller::chassis::r4_vmc {
 
@@ -83,7 +84,8 @@ struct Leg {
     std::array<double, 2> length_jac{}, swing_jac{}, spring_torque{};
 };
 
-inline bool measure(std::size_t side, std::array<double, 2> q, const Calibration& cal, Leg& leg) {
+inline bool measure(std::size_t side, std::array<double, 2> q, const Calibration& cal, Leg& leg,
+                    const WheelMap* wheel_map = nullptr) {
     constexpr double step = 0.0001;
     constexpr double tau = 2 * std::numbers::pi;
     constexpr double hard_swing = 32. * std::numbers::pi / 180.;
@@ -102,11 +104,13 @@ inline bool measure(std::size_t side, std::array<double, 2> q, const Calibration
     Geometry pose;
     if (!forward(g, q, pose))
         return false;
+    if (wheel_map && !wheel_map->evaluate(side, q, pose.wheel, leg.wheel_jac))
+        return false;
     leg.pose = pose;
     leg.length = norm(pose.wheel);
     leg.swing = std::atan2(pose.wheel.x, -pose.wheel.z);
     const double compression = cal.full_extension_m[side] - pose.pin_distance;
-    if (leg.length < .175 || leg.length > .345 || std::abs(leg.swing) > hard_swing
+    if (leg.length < .175 || leg.length > .345 || (!wheel_map && std::abs(leg.swing) > hard_swing)
         || compression < -.001 || compression > .072)
         return false;
 
@@ -120,8 +124,9 @@ inline bool measure(std::size_t side, std::array<double, 2> q, const Calibration
         Geometry above, below;
         if (!forward(g, plus, above) || !forward(g, minus, below))
             return false;
-        const Xz wheel_jac = (0.5 / step) * (above.wheel - below.wheel);
-        leg.wheel_jac[i] = wheel_jac;
+        if (!wheel_map)
+            leg.wheel_jac[i] = (0.5 / step) * (above.wheel - below.wheel);
+        const auto wheel_jac = leg.wheel_jac[i];
         leg.carrier_pitch_jac[i] =
             std::remainder(above.carrier_pitch - below.carrier_pitch, tau) / (2 * step);
         leg.length_jac[i] = dot(pose.wheel, wheel_jac) / leg.length;

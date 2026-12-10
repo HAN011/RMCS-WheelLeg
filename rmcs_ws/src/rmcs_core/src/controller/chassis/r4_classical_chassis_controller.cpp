@@ -191,7 +191,7 @@ private:
             const auto i = 2 * side;
             auto& sample = f.sides[side];
             auto& leg = sample.leg;
-            if (!r4_vmc::measure(side, {legs[i], legs[i + 1]}, springs_, leg))
+            if (!r4_vmc::measure(side, {legs[i], legs[i + 1]}, springs_, leg, &wheel_map_))
                 return f;
 
             const auto wheel = leg.pose.wheel;
@@ -340,6 +340,7 @@ private:
     const bool calibrated_;
     const std::array<double, 4> offsets_;
     const r4_vmc::Calibration springs_;
+    const r4_vmc::WheelMap wheel_map_;
     const double supported_mass_, wheel_radius_;
     R4ClassicalDriveState state_ = R4ClassicalDriveState::locked;
     int arming_ticks_{}, engage_ticks_{};

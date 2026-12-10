@@ -13,6 +13,7 @@ endif()
 
 find_package(ament_cmake_auto REQUIRED)
 ament_auto_find_build_dependencies()
+find_package(nlohmann_json REQUIRED)
 
 set(BUILD_STATIC_LIBRMCS ON CACHE BOOL "Build static librmcs SDK" FORCE)
 set(RMCS_LIBRMCS_SOURCE_DIR "" CACHE PATH "Local librmcs SDK source directory (overrides the release)")
@@ -55,8 +56,8 @@ ament_auto_add_library(
 
 include_directories(${PROJECT_SOURCE_DIR}/include)
 include_directories(${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(${PROJECT_NAME} librmcs-sdk)
+target_link_libraries(${PROJECT_NAME} librmcs-sdk nlohmann_json::nlohmann_json)
 
 pluginlib_export_plugin_description_file(rmcs_executor plugins.xml)
 
-ament_auto_package()
+ament_auto_package(INSTALL_TO_SHARE data)
