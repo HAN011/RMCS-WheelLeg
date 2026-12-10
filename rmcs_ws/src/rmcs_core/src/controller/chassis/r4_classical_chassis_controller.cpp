@@ -32,6 +32,7 @@ constexpr double min_length = .20, max_length = .30;
 constexpr double preparation_length_target = .18;
 constexpr double preparation_length_rate = .020;
 constexpr double preparation_swing_rate = .20;
+constexpr double preparation_torque_limit = 35.;
 constexpr int spring_ramp_ticks = 5;
 constexpr int preparation_ramp_ticks = 300;
 constexpr int handoff_ramp_ticks = 250;
@@ -374,9 +375,11 @@ private:
                 // The length reference starts at the measured pose and is rate limited.
                 const double radial_torque = leg.spring_torque[j] + leg.length_jac[j] * radial;
                 const double swing_torque = leg.swing_jac[j] * angular;
+                const double limited_radial = std::clamp(
+                    radial_torque, -preparation_torque_limit, preparation_torque_limit);
                 preparation_torque_[i + j] = std::clamp(
-                    spring_engage * std::clamp(radial_torque, -20., 20.) + engage * swing_torque,
-                    -20., 20.);
+                    spring_engage * limited_radial + engage * swing_torque,
+                    -preparation_torque_limit, preparation_torque_limit);
             }
             settled = settled && std::abs(length - preparation_length_target) <= .001 && std::abs(swing) <= degree
                 && std::abs(length_rate) <= .04 && std::abs(swing_rate) <= .25;
