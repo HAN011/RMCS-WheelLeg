@@ -12,6 +12,7 @@
 #include <rmcs_utility/rclcpp/node_mixin.hpp>
 
 #include "wheel_leg/joint_coordinates.hpp"
+#include "wheel_leg/r4_u10000.hpp"
 
 namespace rmcs_core::controller::chassis {
 namespace {
@@ -19,7 +20,7 @@ constexpr wheel_leg::LegVector kPolicyReference{-.42, .13722330866417465, .42, -
 
 class WheelLegActionAdapter : public rmcs_executor::Component {
 public:
-    WheelLegActionAdapter() {
+    explicit WheelLegActionAdapter(bool r4_flat) : r4_flat_{r4_flat} {
         for (std::size_t i = 0; i < wheel_leg::kJointNames.size(); ++i)
             register_input(
                 std::string{"/wheel_leg/rl/raw/"} + wheel_leg::kJointNames[i], action_[i]);
@@ -27,12 +28,13 @@ public:
     }
 
     void update() override {
+        const auto& reference = r4_flat_ ? wheel_leg::r4_u10000::kNominal : kPolicyReference;
         for (std::size_t i = 0; i < action_.size(); ++i)
-            (*target_)[i] =
-                i < kPolicyReference.size() ? kPolicyReference[i] + *action_[i] : *action_[i];
+            (*target_)[i] = i < reference.size() ? reference[i] + *action_[i] : *action_[i];
     }
 
 private:
+    bool r4_flat_;
     std::array<InputInterface<double>, 6> action_;
     OutputInterface<wheel_leg::JointVector> target_;
 };
@@ -44,7 +46,8 @@ class WheelLegObservation
     , public rmcs_utility::NodeMixin {
 public:
     WheelLegObservation()
-        : Node{get_component_name(), node::options()} {
+        : Node{get_component_name(), node::options()}
+        , r4_flat_{node::param_or("r4_u10000_flat", false)} {
         register_input("/wheel_leg/state/position", position_);
         register_input("/wheel_leg/state/velocity", velocity_);
         register_input("/wheel_leg/state/gravity", gravity_);
@@ -133,7 +136,11 @@ private:
         const auto nominal = wheel_leg::paired_targets(
             kPolicyReference, {q[0], q[1], q[2], q[3]}, wheel_leg::kWindingBounds);
         for (std::size_t i = 0; i < 6; ++i) {
-            (*feature_position_)[i] = i < 4 ? q[i] - nominal[i] : 0.;
+            if (i >= 4)
+                (*feature_position_)[i] = 0.;
+            else
+                (*feature_position_)[i] =
+                    r4_flat_ ? wheel_leg::r4_u10000::position_delta(q[i], i) : q[i] - nominal[i];
             (*feature_velocity_)[i] = (*velocity_)[i];
             (*feature_action_)[i] = *action_applied_ ? (*applied_action_)[i] : 0.;
         }
@@ -155,8 +162,9 @@ private:
     OutputInterface<std::vector<double>> policy_context_;
 
     // Actions must reach the controller before the policy samples its applied-action history.
+    const bool r4_flat_;
     std::shared_ptr<WheelLegActionAdapter> action_adapter_{
-        create_partner_component<WheelLegActionAdapter>(get_component_name() + "_actions")};
+        create_partner_component<WheelLegActionAdapter>(get_component_name() + "_actions", r4_flat_)};
     std::optional<std::size_t> last_sample_tick_;
     std::size_t next_frame_sequence_ = 0;
     std::size_t last_reset_count_ = 0;

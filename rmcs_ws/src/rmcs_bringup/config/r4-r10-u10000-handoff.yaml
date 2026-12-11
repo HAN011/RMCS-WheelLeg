@@ -1,0 +1,257 @@
+# R10 vehicle calibration. Press R in settled LQR to request the u10000 handoff.
+# Double-down disarms both controllers and clears the handoff fault latch.
+rmcs_executor:
+  ros__parameters:
+    update_rate: 1000.0
+    components:
+      - rmcs_core::hardware::WheelLeg -> wheel_leg
+      - rmcs_core::controller::chassis::WheelLegChassisController -> wheel_leg_chassis_controller
+      - rmcs_core::controller::chassis::WheelLegStateEstimator -> wheel_leg_state_estimator
+      - rmcs_core::controller::chassis::R4ClassicalChassisController -> flat_chassis
+      - rmcs_rl::R4ClassicalEffort -> r4_classical_effort
+      - rmcs_core::controller::chassis::WheelLegObservation -> wheel_leg_observation
+      - rmcs_rl::RlBridge -> rl_bridge
+      - rmcs_core::controller::chassis::WheelLegController -> wheel_leg_controller
+      - rmcs_core::controller::chassis::R4ClassicalTorqueGate -> flat_torque_gate
+      - rmcs_core::controller::gimbal::SimpleGimbalController -> gimbal_controller
+      - rmcs_core::controller::pid::ErrorPidController -> yaw_angle_pid_controller
+      - rmcs_core::controller::pid::PidController -> yaw_velocity_pid_controller
+      - rmcs_core::controller::gimbal::YawFrictionFeedforward -> yaw_friction_ff
+      - rmcs_core::controller::pid::ErrorPidController -> pitch_angle_pid_controller
+      - rmcs_core::controller::pid::PidController -> pitch_velocity_pid_controller
+      - rmcs_core::controller::gimbal::PitchGravityFeedforward -> pitch_gravity_ff
+      - rmcs_rl::StateMirror -> flat_mirror
+      - rmcs_core::debug::ValueCollector -> value_collector
+
+wheel_leg:
+  ros__parameters:
+    board_serial_bottom_board: AF-CBB3-7053-32C5-F3B5-B460-A786-DA9A-1FF1
+    board_serial_gimbal_board: AF-46C7-7B12-9364-64F6-D95A-E4F4-9299-1B75
+    yaw_motor_zero_point: 58379
+    dm_arming_timeout_ms: 100.0
+    require_dm_arming_ack: true
+    alternate_leg_can: true
+    motor_feedback_timeout_ms: 20.0
+    pitch_motor_zero_point: 12637
+
+wheel_leg_chassis_controller:
+  ros__parameters:
+    yaw_rate_max: 4.0
+    following_velocity_kp: 15.0
+    deadzone: 0.05
+    command_height_min: 0.23
+    command_height_max: 0.38
+    default_command_height: 0.305
+    height_rate: 0.3
+    classical_remote: true
+    classical_remote_height_command: true
+    flat_classical_only: true
+    vx_max: 2.0
+    classical_spin_enabled: true
+    spin_yaw_rate: 3.141592653589793
+    yaw_stick_rate: 0.35
+    manual_gimbal_yaw_rate_radps: 0.70
+    leg_length_rate_mps: 0.04
+
+gimbal_controller:
+  ros__parameters:
+    classical_remote: true
+    flat_classical_only: true
+    upper_limit: -0.6109
+    lower_limit: 0.5236
+    yaw_manual_velocity_ff_scale: 1.0
+    yaw_manual_velocity_ff_limit: 0.5 # rad/s
+
+yaw_angle_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/yaw/control_angle_error
+    control: /gimbal/yaw/control_velocity
+    feedforward: /gimbal/yaw/manual_reference_velocity_ff
+    kp: 5.25
+    ki: 0.0
+    kd: 0.0
+
+yaw_velocity_pid_controller:
+  ros__parameters:
+    output_min: -13.016528925619838
+    output_max: 13.016528925619838
+    measurement: /gimbal/yaw/velocity_imu
+    setpoint: /gimbal/yaw/control_velocity
+    control: /gimbal/yaw/pid_control_torque
+    kp: 4.338842975206612
+    ki: 0.0
+    kd: 0.0
+
+yaw_friction_ff:
+  ros__parameters:
+    yaw_coulomb_ff: 1.900073586214
+    yaw_static_friction_ff: 2.154345703125
+    yaw_viscous_ff: 0.268394277055
+    yaw_stribeck_velocity: 0.003113460384
+    yaw_ff_velocity_smoothing: 0.05
+    yaw_friction_ff_scale: 1.2
+    yaw_ff_torque_limit: 2.314049586777 # 0.8 N·m at the bench.
+    yaw_ff_slew_rate: 289.256198347107
+    yaw_total_torque_limit: 8.677685950413 # 3.0 N·m at the bench.
+
+pitch_angle_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/pitch/control_angle_error
+    control: /gimbal/pitch/control_velocity
+    kp: 6.0
+    ki: 0.0
+    kd: 0.0
+
+pitch_velocity_pid_controller:
+  ros__parameters:
+    output_min: -13.016528925619838
+    output_max: 13.016528925619838
+    measurement: /gimbal/pitch/velocity_imu
+    setpoint: /gimbal/pitch/control_velocity
+    control: /gimbal/pitch/control_torque
+    feedforward: /gimbal/pitch/torque_ff
+    kp: 4.338842975206612
+    ki: 0.0
+    kd: 0.0
+
+pitch_gravity_ff:
+  ros__parameters:
+    pitch_gravity_ff_gain: 2.6033057851239674
+    pitch_gravity_ff_phase: 0.75
+
+flat_chassis:
+  ros__parameters:
+    calibration_confirmed: true
+    vmc_preparation: true
+    preparation_length_target_m: 0.30
+    rl_handoff: true
+    roll_zero_rad: -0.09564 # Mean measured roll with the chassis level and stationary.
+    leg_encoder_offset_correction_rad: [0.0, 0.0, 0.0, 0.0]
+    spring_full_extension_m: [0.232, 0.232]
+    spring_force_scale: [1.0, 1.0]
+    supported_mass_kg: 21.04174
+    wheel_radius_m: 0.059944285079836845
+
+r4_classical_effort:
+  ros__parameters:
+    gated_output: true
+    model_path: $(find-pkg-share rmcs_bringup)/models/r4-r10/policy.onnx
+
+wheel_leg_observation:
+  ros__parameters:
+    r4_u10000_flat: true
+
+rl_bridge:
+  ros__parameters:
+    rl_base: /wheel_leg/rl
+    rl_model_path: $(find-pkg-share rmcs_bringup)/models/R4-u10000-flat.onnx
+    policy_rate: 50.0
+    history_length: 1
+    max_action_age: 0.06
+    enable_interface: /wheel_leg/rl/input/enable
+    reset_interface: /chassis/reset_count
+    observation_frame_sequence_interface: /wheel_leg/rl/features/frame_sequence
+    observation_epoch_interface: /wheel_leg/rl/features/epoch
+    expected_metadata:
+      leg_winding_version: paired_common_v1
+
+    observations:
+      order: [command, height, gyro, gravity, position, velocity, previous_action, auxiliary]
+      command: {source: /wheel_leg/rl/features/command, type: array, size: 3, precision: float32, clip: [-100.0, 100.0]}
+      height: {source: /wheel_leg/rl/features/height, precision: float32, scale: 5.0, clip: [-100.0, 100.0]}
+      gyro: {source: /wheel_leg/rl/features/gyro, type: array, size: 3, precision: float32, scale: 0.5, clip: [-100.0, 100.0]}
+      gravity: {source: /wheel_leg/rl/features/gravity, type: array, size: 3, precision: float32, clip: [-100.0, 100.0]}
+      position: {source: /wheel_leg/rl/features/position, type: array, size: 6, precision: float32, clip: [-100.0, 100.0]}
+      velocity: {source: /wheel_leg/rl/features/velocity, type: array, size: 6, precision: float32, scale: 0.1, clip: [-100.0, 100.0]}
+      previous_action: {source: /wheel_leg/rl/features/previous_action, type: array, size: 6, precision: float32, clip: [-100.0, 100.0]}
+      auxiliary: {source: /wheel_leg/rl/features/auxiliary, type: array, size: 7, precision: float32, clip: [-100.0, 100.0]}
+    actions:
+      order: [left_hip, left_knee, right_hip, right_knee, left_wheel, right_wheel]
+      left_hip: {output: /wheel_leg/rl/raw/left_hip_joint, scale: 0.25, clip: [-0.75, 0.75]}
+      left_knee: {output: /wheel_leg/rl/raw/left_knee_joint, scale: 0.25, clip: [-0.75, 0.75]}
+      right_hip: {output: /wheel_leg/rl/raw/right_hip_joint, scale: 0.25, clip: [-0.75, 0.75]}
+      right_knee: {output: /wheel_leg/rl/raw/right_knee_joint, scale: 0.25, clip: [-0.75, 0.75]}
+      left_wheel: {output: /wheel_leg/rl/raw/left_wheel, scale: 10.0, clip: [-90.0, 90.0]}
+      right_wheel: {output: /wheel_leg/rl/raw/right_wheel, scale: 10.0, clip: [-90.0, 90.0]}
+
+wheel_leg_controller:
+  ros__parameters:
+    gated_output: true
+    r4_u10000_flat: true
+    jump_apex: 0.46
+    # Training outcome deadline is episode-relative; request starts at 0.6--1.0 s.
+    # 3.7 s uses the midpoint delay, matching the existing flat-jump reference.
+    jump_request_duration: 3.7
+    moving_jump_vx_max: 1.0
+    jump_vx_rate: 2.0
+
+flat_mirror:
+  ros__parameters:
+    topic_prefix: /r4_classical/telemetry
+    frame_id: base_link
+    rate: 50.0
+    values:
+      flat:
+        feedback: /r4_classical/flat/feedback
+        roll_measured_rad: /r4_classical/flat/roll_measured_rad
+        roll_corrected_rad: /r4_classical/flat/roll_corrected_rad
+        state: /r4_classical/flat/state
+        drive_active: /r4_classical/flat/drive_active
+        vmc_valid: /r4_classical/flat/vmc_valid
+        preparation_ready: /r4_classical/flat/preparation_ready
+        spin_active: /r4_classical/flat/spin_active
+        yaw_rate_reference: /r4_classical/flat/yaw_rate_reference
+        swing: /r4_classical/flat/swing
+      gimbal:
+        yaw: /gimbal/yaw/angle
+        pitch: /gimbal/pitch/angle
+      chassis:
+        angular_velocity: /wheel_leg/imu/angular_velocity
+        blockers: /wheel_leg/control_ready_blockers
+        remote_fresh: /wheel_leg/remote_fresh
+        left_switch: /remote/switch/left
+        right_switch: /remote/switch/right
+
+value_collector:
+  ros__parameters:
+    csv_path: /tmp/r4-r10-u10000-<timestamp>.csv
+    write_interval: 1
+    flush_interval: 1000
+    signals:
+      - /predefined/update_count
+      - /gimbal/yaw/angle
+      - /gimbal/pitch/angle
+      - /gimbal/yaw/control_torque
+      - /gimbal/pitch/control_torque
+      - /r4_classical/flat/state
+      - /r4_classical/flat/drive_active
+      - /r4_classical/flat/engage
+      - /r4_classical/flat/vmc_valid
+      - /r4_classical/flat/preparation_ready
+      - /r4_classical/flat/rl_requested
+      - /r4_classical/flat/rl_support_height
+      - /r4_classical/flat/rl_height_fault
+      - /r4_classical/flat/rl_blend
+      - /r4_classical/flat/rl_output_fault
+      - /wheel_leg/rl/input/height
+      - /wheel_leg/rl/action_seq
+      - /wheel_leg/rl/action_applied
+      - /r4_classical/flat/spin_active
+      - /r4_classical/flat/yaw_rate_reference
+      - /r4_classical/flat/swing
+      - /r4_classical/flat/feedback
+      - /r4_classical/flat/roll_measured_rad
+      - /r4_classical/flat/roll_corrected_rad
+      - /r4_classical/observation_valid
+      - /r4_classical/observation
+      - /r4_classical/inference_count
+      - /r4_classical/raw_effort
+      - /wheel_leg/remote_fresh
+      - /wheel_leg/control_ready
+      - /wheel_leg/control_ready_blockers
+      - /wheel_leg/left_hip_joint/control_torque
+      - /wheel_leg/left_knee_joint/control_torque
+      - /wheel_leg/right_hip_joint/control_torque
+      - /wheel_leg/right_knee_joint/control_torque
+      - /wheel_leg/left_wheel/control_torque
+      - /wheel_leg/right_wheel/control_torque

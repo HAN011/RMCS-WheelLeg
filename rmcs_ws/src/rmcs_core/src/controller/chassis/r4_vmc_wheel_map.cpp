@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <numbers>
 #include <stdexcept>
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
@@ -48,11 +49,11 @@ WheelMap::WheelMap() {
         xyz.size() != mean_.size() || valid.size() != mean_.size())
         throw std::invalid_argument("Invalid R4 VMC grid");
 
-    const auto hips = geometry.at("hip_m").get<std::array<std::array<double, 3>, 2>>();
+    hips_ = geometry.at("hip_m").get<std::array<std::array<double, 3>, 2>>();
     centers_.resize(mean_.size() * delta_.size());
     valid_.reserve(centers_.size());
     for (std::size_t m = 0; m < mean_.size(); ++m) {
-        if (valid.at(m).size() != delta_.size() || xyz.at(m).size() != hips.size())
+        if (valid.at(m).size() != delta_.size() || xyz.at(m).size() != hips_.size())
             throw std::invalid_argument("Invalid R4 VMC row");
         for (const auto& side : xyz.at(m))
             if (side.size() != delta_.size())
@@ -65,15 +66,16 @@ WheelMap::WheelMap() {
             auto& entry = centers_[m * delta_.size() + d];
             for (std::size_t side = 0; side < entry.size(); ++side) {
                 const auto point = xyz.at(m).at(side).at(d).get<std::array<double, 3>>();
-                entry[side] = {point[0] - hips[side][0], point[2] - hips[side][2]};
-                if (!std::isfinite(entry[side].x) || !std::isfinite(entry[side].z))
+                entry[side] = point;
+                if (!std::ranges::all_of(point, [](double x) { return std::isfinite(x); }))
                     throw std::invalid_argument("Invalid R4 VMC wheel center");
             }
         }
     }
 }
 
-bool WheelMap::sample(std::size_t side, const std::array<double, 2>& q, Xz& center) const {
+bool WheelMap::sample(
+    std::size_t side, const std::array<double, 2>& q, std::array<double, 3>& center) const {
     // Match the MuJoCo WheelMap joint sign convention and interpolate only valid cells.
     const double sign = side == 0 ? 1. : -1.;
     const double mean = sign * (q[0] + q[1]) * 0.5;
@@ -91,28 +93,39 @@ bool WheelMap::sample(std::size_t side, const std::array<double, 2>& q, Xz& cent
 
     const double mw = (mean - mean_[m]) / (mean_[m + 1] - mean_[m]);
     const double dw = (delta - delta_[d]) / (delta_[d + 1] - delta_[d]);
-    const auto interpolate = [&](double Xz::*field) {
-        return std::lerp(std::lerp(centers_[low][side].*field, centers_[low + 1][side].*field, dw),
-                         std::lerp(centers_[high][side].*field, centers_[high + 1][side].*field, dw),
-                         mw);
-    };
-    center = {interpolate(&Xz::x), interpolate(&Xz::z)};
+    for (std::size_t axis = 0; axis < center.size(); ++axis) {
+        center[axis] = std::lerp(
+            std::lerp(centers_[low][side][axis], centers_[low + 1][side][axis], dw),
+            std::lerp(centers_[high][side][axis], centers_[high + 1][side][axis], dw), mw);
+    }
     return true;
+}
+
+bool WheelMap::body_center(std::size_t side, const std::array<double, 2>& q,
+                           std::array<double, 3>& center) const {
+    if (side >= hips_.size() || !std::isfinite(q[0]) || !std::isfinite(q[1]))
+        return false;
+    constexpr double turn = 2. * std::numbers::pi;
+    const double winding = turn * std::nearbyint((q[0] * .5 + q[1] * .5) / turn);
+    return sample(side, {q[0] - winding, q[1] - winding}, center);
 }
 
 bool WheelMap::evaluate(std::size_t side, const std::array<double, 2>& q, Xz& center,
                         std::array<Xz, 2>& jacobian) const {
     constexpr double step = .005;
-    if (side >= 2 || !std::isfinite(q[0]) || !std::isfinite(q[1]) || !sample(side, q, center))
+    std::array<double, 3> body{};
+    if (side >= hips_.size() || !std::isfinite(q[0]) || !std::isfinite(q[1])
+        || !sample(side, q, body))
         return false;
+    center = {body[0] - hips_[side][0], body[2] - hips_[side][2]};
     for (std::size_t i = 0; i < jacobian.size(); ++i) {
         auto plus = q, minus = q;
         plus[i] += step;
         minus[i] -= step;
-        Xz above, below;
+        std::array<double, 3> above{}, below{};
         if (!sample(side, plus, above) || !sample(side, minus, below))
             return false;
-        jacobian[i] = {(above.x - below.x) / (2. * step), (above.z - below.z) / (2. * step)};
+        jacobian[i] = {(above[0] - below[0]) / (2. * step), (above[2] - below[2]) / (2. * step)};
     }
     return true;
 }

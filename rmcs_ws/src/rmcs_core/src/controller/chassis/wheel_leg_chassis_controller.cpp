@@ -26,6 +26,8 @@ public:
     WheelLegChassisController()
         : Node{get_component_name(), node::options()} {
         classical_remote_ = get_parameter_or<bool>("classical_remote", false);
+        classical_remote_height_command_ =
+            get_parameter_or<bool>("classical_remote_height_command", false);
         flat_classical_only_ = get_parameter_or<bool>("flat_classical_only", false);
         classical_spin_enabled_ = get_parameter_or<bool>("classical_spin_enabled", false);
         node::param("vx_max", vx_max_);
@@ -86,7 +88,7 @@ public:
                     update_jump_request(left, right);
                 update_mode(left, right);
                 update_velocity_command();
-                if (!classical_remote_)
+                if (!classical_remote_ || classical_remote_height_command_)
                     update_height_command();
             }
         }
@@ -292,6 +294,7 @@ private:
     double height_min_, height_max_, nominal_height_, height_rate_;
 
     double manual_gimbal_yaw_rate_ = 0., leg_length_rate_ = 0.;
+    bool classical_remote_height_command_ = false;
     bool classical_remote_ = false, flat_classical_only_ = false, classical_spin_enabled_ = false;
     rmcs_msgs::ChassisMode mode_before_classical_spin_ = rmcs_msgs::ChassisMode::AUTO;
     bool armed_ = false, was_armed_ = false, disarm_pending_ = false, resetting_ = false;
