@@ -229,6 +229,16 @@ value_collector:
       - /r4_classical/flat/vmc_valid
       - /r4_classical/flat/preparation_ready
       - /r4_classical/flat/rl_requested
+      - /r4_classical/flat/rl_switch_up_tick
+      - /r4_classical/flat/rl_capture_prior_ticks
+      - /r4_classical/flat/rl_capture_settled
+      - /r4_classical/flat/rl_capture_flat_mode
+      - /r4_classical/flat/rl_capture_movement_key
+      - /r4_classical/flat/rl_capture_switches
+      - /r4_classical/flat/rl_capture_stick_peak
+      - /wheel_leg/imu/angular_velocity
+      - /wheel_leg/state/velocity
+      - /wheel_leg/state/gravity
       - /r4_classical/flat/rl_support_height
       - /r4_classical/flat/rl_height_fault
       - /r4_classical/flat/rl_blend

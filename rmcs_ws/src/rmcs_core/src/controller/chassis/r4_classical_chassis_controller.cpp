@@ -40,6 +40,7 @@ constexpr double max_forward_speed = 2., max_forward_acceleration = .60;
 constexpr double spin_stop_rate = .15;
 // u10000 trained against root height above the ground under the two wheels.
 constexpr double rl_min_support_height = .17, rl_max_support_height = .40;
+constexpr double rl_capture_max_forward_speed = .40;
 constexpr int rl_capture_hold_ticks = 150;
 
 struct LengthFeedback {
@@ -107,6 +108,7 @@ public:
             throw std::invalid_argument("Invalid R4 supported mass or wheel radius");
 
         register_input("/predefined/update_rate", rate_);
+        register_input("/predefined/update_count", update_count_);
         register_input("/wheel_leg/state/position", position_);
         register_input("/wheel_leg/state/velocity", velocity_);
         register_input("/wheel_leg/state/gravity", gravity_);
@@ -135,6 +137,16 @@ public:
         register_output("/r4_classical/flat/engage", engage_, 0.);
         register_output("/r4_classical/flat/vmc_valid", vmc_valid_, false);
         register_output("/r4_classical/flat/rl_requested", rl_requested_output_, false);
+        register_output("/r4_classical/flat/rl_switch_up_tick", rl_switch_up_tick_,
+                        std::numeric_limits<std::size_t>::max());
+        register_output("/r4_classical/flat/rl_capture_prior_ticks", rl_capture_prior_ticks_, 0);
+        register_output("/r4_classical/flat/rl_capture_settled", rl_capture_settled_, false);
+        register_output("/r4_classical/flat/rl_capture_flat_mode", rl_capture_flat_mode_, false);
+        register_output("/r4_classical/flat/rl_capture_movement_key", rl_capture_movement_key_, false);
+        register_output("/r4_classical/flat/rl_capture_switches", rl_capture_switches_,
+                        std::array<double, 2>{});
+        register_output("/r4_classical/flat/rl_capture_stick_peak", rl_capture_stick_peak_,
+                        std::array<double, 2>{});
         register_output("/r4_classical/flat/rl_height_fault", rl_height_fault_output_, false);
         register_output("/r4_classical/flat/rl_support_height", rl_support_height_,
                         std::vector<double>(2, std::numeric_limits<double>::quiet_NaN()));
@@ -388,8 +400,13 @@ private:
         using rmcs_msgs::Switch;
         const bool dual_middle = *left_ == Switch::MIDDLE && *right_ == Switch::MIDDLE;
         const bool was_dual_middle = std::exchange(last_dual_middle_, dual_middle);
-        const bool request_edge =
-            was_dual_middle && *left_ == Switch::MIDDLE && *right_ == Switch::UP;
+        const bool left_middle_right_up = *left_ == Switch::MIDDLE && *right_ == Switch::UP;
+        const bool fresh_right_up = *remote_fresh_ && left_middle_right_up;
+        const bool entered_right_up =
+            !std::exchange(last_left_middle_right_up_, fresh_right_up) && fresh_right_up;
+        if (entered_right_up)
+            *rl_switch_up_tick_ = *update_count_;
+        const bool request_edge = was_dual_middle && left_middle_right_up;
         const bool height_ok = f.vmc_valid && std::ranges::all_of(
             f.support_height, [](double height) {
                 return std::isfinite(height) && height >= rl_min_support_height
@@ -406,13 +423,21 @@ private:
         const bool in_flat_mode = *mode_ == rmcs_msgs::ChassisMode::AUTO
             || *mode_ == rmcs_msgs::ChassisMode::STEP_DOWN;
         const bool active_flat = state_ == active && in_flat_mode;
-        const bool settled = active_flat && height_ok && left_stick_->cwiseAbs().maxCoeff() <= .05
-            && right_stick_->cwiseAbs().maxCoeff() <= .05
-            && !keyboard_->w && !keyboard_->s && !keyboard_->a && !keyboard_->d
+        const std::array stick_peak{left_stick_->cwiseAbs().maxCoeff(),
+                                    right_stick_->cwiseAbs().maxCoeff()};
+        const bool movement_key = keyboard_->w || keyboard_->s || keyboard_->a || keyboard_->d;
+        const bool settled = active_flat && height_ok && stick_peak[0] <= .05
+            && stick_peak[1] <= .05 && !movement_key
             && std::abs(f.pitch) <= 10. * degree && std::abs(f.roll_corrected) <= 10. * degree
-            && std::abs(f.actual) <= .15 && omega_->norm() <= .5
+            && std::abs(f.actual) <= rl_capture_max_forward_speed && omega_->norm() <= .5
             && std::ranges::all_of(velocity_->begin(), velocity_->begin() + 4,
                                    [](double speed) { return std::abs(speed) <= .5; });
+        *rl_capture_prior_ticks_ = rl_settled_ticks_;
+        *rl_capture_settled_ = settled;
+        *rl_capture_flat_mode_ = in_flat_mode;
+        *rl_capture_movement_key_ = movement_key;
+        *rl_capture_switches_ = {static_cast<double>(*left_), static_cast<double>(*right_)};
+        *rl_capture_stick_peak_ = stick_peak;
         if (request_edge && settled && rl_settled_ticks_ == rl_capture_hold_ticks)
             rl_requested_ = true;
         rl_settled_ticks_ = dual_middle && settled
@@ -574,7 +599,7 @@ private:
 
     const bool calibrated_, vmc_preparation_, rl_handoff_;
     const double preparation_length_target_;
-    bool last_dual_middle_{}, rl_requested_{};
+    bool last_dual_middle_{}, last_left_middle_right_up_{}, rl_requested_{};
     int rl_settled_ticks_{};
     const std::array<double, 4> offsets_;
     const r4_vmc::Calibration springs_;
@@ -601,11 +626,15 @@ private:
     InputInterface<rmcs_msgs::ChassisMode> mode_;
     InputInterface<bool> enabled_, stop_, ready_, remote_fresh_;
     InputInterface<int> blockers_;
-    InputInterface<std::size_t> reset_count_;
+    InputInterface<std::size_t> reset_count_, update_count_;
     OutputInterface<int> state_output_;
     OutputInterface<double> engage_;
     OutputInterface<bool> valid_, vmc_valid_, preparation_ready_output_, spin_active_output_;
     OutputInterface<bool> rl_requested_output_, rl_height_fault_output_;
+    OutputInterface<std::size_t> rl_switch_up_tick_;
+    OutputInterface<int> rl_capture_prior_ticks_;
+    OutputInterface<bool> rl_capture_settled_, rl_capture_flat_mode_, rl_capture_movement_key_;
+    OutputInterface<std::array<double, 2>> rl_capture_switches_, rl_capture_stick_peak_;
     OutputInterface<std::vector<double>> rl_support_height_;
     OutputInterface<double> yaw_rate_reference_output_, roll_measured_output_, roll_corrected_output_;
     OutputInterface<wheel_leg::LegVector> preparation_effort_;
