@@ -1,4 +1,4 @@
-# R10 vehicle calibration. Press R in settled LQR to request the u10000 handoff.
+# Settle in LQR with both switches in the middle. Move the right switch up to request u10000.
 # Double-down disarms both controllers and clears the handoff fault latch.
 rmcs_executor:
   ros__parameters:

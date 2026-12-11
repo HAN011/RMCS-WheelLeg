@@ -295,6 +295,8 @@ private:
         using rmcs_msgs::Switch;
         const auto left = *left_, right = *right_;
         const bool middle = left == Switch::MIDDLE && right == Switch::MIDDLE;
+        const bool run_position = middle || (rl_handoff_ && state_ == active
+            && left == Switch::MIDDLE && right == Switch::UP);
         const bool down = left == Switch::DOWN && right == Switch::DOWN;
         const bool switch_transition = (left == Switch::DOWN && right == Switch::MIDDLE)
                                     || (right == Switch::DOWN && left == Switch::MIDDLE);
@@ -350,7 +352,7 @@ private:
             }
         } else if (state_ == standby && switch_transition) {
             return;
-        } else if (reset || !middle || !*enabled_ || *stop_ || !(flat || spinning) || !upright || !f.vmc_valid
+        } else if (reset || !run_position || !*enabled_ || *stop_ || !(flat || spinning) || !upright || !f.vmc_valid
                    || (*blockers_ & ~dm_enable_blockers) != 0
                    || !left_stick_->allFinite() || !right_stick_->allFinite()
                    || !std::isfinite(*forward_) || !std::isfinite(*lift_)) {
@@ -383,8 +385,11 @@ private:
     void update_rl_handoff(const Feedback& f) {
         if (!rl_handoff_)
             return;
-        const bool key = keyboard_->r;
-        const bool edge = !std::exchange(last_rl_key_, key) && key;
+        using rmcs_msgs::Switch;
+        const bool dual_middle = *left_ == Switch::MIDDLE && *right_ == Switch::MIDDLE;
+        const bool was_dual_middle = std::exchange(last_dual_middle_, dual_middle);
+        const bool request_edge =
+            was_dual_middle && *left_ == Switch::MIDDLE && *right_ == Switch::UP;
         const bool height_ok = f.vmc_valid && std::ranges::all_of(
             f.support_height, [](double height) {
                 return std::isfinite(height) && height >= rl_min_support_height
@@ -408,10 +413,10 @@ private:
             && std::abs(f.actual) <= .15 && omega_->norm() <= .5
             && std::ranges::all_of(velocity_->begin(), velocity_->begin() + 4,
                                    [](double speed) { return std::abs(speed) <= .5; });
-        rl_settled_ticks_ =
-            settled ? std::min(rl_settled_ticks_ + 1, rl_capture_hold_ticks) : 0;
-        if (edge && rl_settled_ticks_ == rl_capture_hold_ticks)
+        if (request_edge && settled && rl_settled_ticks_ == rl_capture_hold_ticks)
             rl_requested_ = true;
+        rl_settled_ticks_ = dual_middle && settled
+            ? std::min(rl_settled_ticks_ + 1, rl_capture_hold_ticks) : 0;
 
         if (rl_requested_ && (!active_flat || !height_ok)) {
             *rl_height_fault_output_ = !height_ok;
@@ -569,7 +574,7 @@ private:
 
     const bool calibrated_, vmc_preparation_, rl_handoff_;
     const double preparation_length_target_;
-    bool last_rl_key_{}, rl_requested_{};
+    bool last_dual_middle_{}, rl_requested_{};
     int rl_settled_ticks_{};
     const std::array<double, 4> offsets_;
     const r4_vmc::Calibration springs_;
