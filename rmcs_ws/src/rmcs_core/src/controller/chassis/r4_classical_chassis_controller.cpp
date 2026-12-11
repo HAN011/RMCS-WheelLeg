@@ -429,9 +429,7 @@ private:
         const bool settled = active_flat && height_ok && stick_peak[0] <= .05
             && stick_peak[1] <= .05 && !movement_key
             && std::abs(f.pitch) <= 10. * degree && std::abs(f.roll_corrected) <= 10. * degree
-            && std::abs(f.actual) <= rl_capture_max_forward_speed && omega_->norm() <= .5
-            && std::ranges::all_of(velocity_->begin(), velocity_->begin() + 4,
-                                   [](double speed) { return std::abs(speed) <= .5; });
+            && std::abs(f.actual) <= rl_capture_max_forward_speed && omega_->norm() <= .5;
         *rl_capture_prior_ticks_ = rl_settled_ticks_;
         *rl_capture_settled_ = settled;
         *rl_capture_flat_mode_ = in_flat_mode;
