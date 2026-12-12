@@ -1,0 +1,216 @@
+# Single-process, 1 ms MuJoCo feedback and motor API commands.
+rmcs_executor:
+  ros__parameters:
+    clock: stepped
+    update_rate: 1000.0
+    components:
+      - rmcs_rl::PipeFeedback -> pipe_feedback
+      - rmcs_rl::R4MujocoGimbalFeedback -> mujoco_gimbal_feedback
+      - rmcs_core::controller::chassis::WheelLegChassisController -> wheel_leg_chassis_controller
+      - rmcs_rl::R4MujocoDriveFeedback -> mujoco_drive_feedback
+      - rmcs_core::controller::chassis::WheelLegStateEstimator -> wheel_leg_state_estimator
+      - rmcs_core::controller::chassis::R4ClassicalChassisController -> flat_chassis
+      - rmcs_rl::R4ClassicalEffort -> r4_classical_effort
+      - rmcs_core::controller::chassis::R4LineBMpc -> line_b_mpc
+      - rmcs_core::controller::chassis::R4ClassicalTorqueGate -> flat_torque_gate
+      - rmcs_core::controller::gimbal::SimpleGimbalController -> gimbal_controller
+      - rmcs_core::controller::pid::ErrorPidController -> yaw_angle_pid_controller
+      - rmcs_core::controller::pid::PidController -> yaw_velocity_pid_controller
+      - rmcs_core::controller::gimbal::YawFrictionFeedforward -> yaw_friction_ff
+      - rmcs_core::controller::pid::ErrorPidController -> pitch_angle_pid_controller
+      - rmcs_core::controller::pid::PidController -> pitch_velocity_pid_controller
+      - rmcs_core::controller::gimbal::PitchGravityFeedforward -> pitch_gravity_ff
+
+pipe_feedback:
+  ros__parameters:
+    tag_nonfinite: true
+    outputs:
+      order: [left_stick, right_stick, left_switch, right_switch, keyboard, knob, gimbal_yaw, friction,
+              gimbal_pitch, gimbal_orientation, gimbal_yaw_gyro, gimbal_pitch_gyro, mouse_velocity,
+              imu_q, imu_omega, dr16_frame, ready_blockers,
+              lh_q, lh_dq, lk_q, lk_dq, rh_q, rh_dq, rk_q, rk_dq, lw_q, lw_dq, rw_q, rw_dq]
+      left_stick: {path: /remote/joystick/left, type: vector2, initial: [0.0, 0.0]}
+      right_stick: {path: /remote/joystick/right, type: vector2, initial: [0.0, 0.0]}
+      left_switch: {path: /remote/switch/left, type: switch, initial: 0}
+      right_switch: {path: /remote/switch/right, type: switch, initial: 0}
+      keyboard: {path: /remote/keyboard, type: keyboard_bits, initial: 0}
+      knob: {path: /remote/rotary_knob, type: double, initial: 0.0}
+      gimbal_yaw: {path: /gimbal/yaw/angle, type: double, initial: 0.0}
+      friction: {path: /gimbal/friction_enabled, type: bool, initial: false}
+      gimbal_pitch: {path: /gimbal/pitch/angle, type: double, initial: 0.0}
+      gimbal_orientation: {path: /r4_mujoco/gimbal/orientation, type: quaternion_wxyz, initial: [1.0, 0.0, 0.0, 0.0]}
+      gimbal_yaw_gyro: {path: /gimbal/yaw/velocity_imu, type: double, initial: 0.0}
+      gimbal_pitch_gyro: {path: /gimbal/pitch/velocity_imu, type: double, initial: 0.0}
+      mouse_velocity: {path: /remote/mouse/velocity, type: vector2, initial: [0.0, 0.0]}
+      imu_q: {path: /wheel_leg/imu/quaternion, type: quaternion_wxyz, initial: [1.0, 0.0, 0.0, 0.0]}
+      imu_omega: {path: /wheel_leg/imu/angular_velocity, type: vector3, initial: [0.0, 0.0, 0.0]}
+      dr16_frame: {path: /r4_mujoco/dr16_frame, type: uint64, initial: 0}
+      ready_blockers: {path: /r4_mujoco/control_ready_blockers, type: int, initial: 2047}
+      lh_q: {path: /wheel_leg/left_hip_joint/angle, type: double, initial: 0.0}
+      lh_dq: {path: /wheel_leg/left_hip_joint/velocity, type: double, initial: 0.0}
+      lk_q: {path: /wheel_leg/left_knee_joint/angle, type: double, initial: 0.0}
+      lk_dq: {path: /wheel_leg/left_knee_joint/velocity, type: double, initial: 0.0}
+      rh_q: {path: /wheel_leg/right_hip_joint/angle, type: double, initial: 0.0}
+      rh_dq: {path: /wheel_leg/right_hip_joint/velocity, type: double, initial: 0.0}
+      rk_q: {path: /wheel_leg/right_knee_joint/angle, type: double, initial: 0.0}
+      rk_dq: {path: /wheel_leg/right_knee_joint/velocity, type: double, initial: 0.0}
+      lw_q: {path: /wheel_leg/left_wheel/angle, type: double, initial: 0.0}
+      lw_dq: {path: /wheel_leg/left_wheel/velocity, type: double, initial: 0.0}
+      rw_q: {path: /wheel_leg/right_wheel/angle, type: double, initial: 0.0}
+      rw_dq: {path: /wheel_leg/right_wheel/velocity, type: double, initial: 0.0}
+    inputs:
+      - /remote/joystick/left
+      - /remote/joystick/right
+      - /remote/switch/left
+      - /remote/switch/right
+      - /chassis/control_velocity
+      - /chassis/control_height
+      - /chassis/control_enable
+      - /chassis/control_mode
+      - /r4_classical/remote/enabled
+      - /r4_classical/remote/emergency_stop
+      - /r4_classical/remote/forward_mps
+      - /r4_classical/remote/gimbal_yaw_rate_radps
+      - /r4_classical/remote/leg_length_rate_mps
+      - /r4_classical/remote/spin_rate_radps
+      - /r4_classical/remote/climb_request_count
+      - /chassis/reset_count
+      - /gimbal/yaw/control_torque
+      - /gimbal/pitch/control_torque
+      - /predefined/update_count
+      - /r4_classical/flat/state
+      - /r4_classical/flat/drive_active
+      - /r4_classical/flat/engage
+      - /r4_classical/flat/vmc_valid
+      - /r4_classical/flat/preparation_ready
+      - /r4_classical/flat/spin_active
+      - /r4_classical/flat/yaw_rate_reference
+      - /r4_classical/flat/swing
+      - /r4_classical/flat/feedback
+      - /r4_classical/flat/roll_measured_rad
+      - /r4_classical/flat/roll_corrected_rad
+      - /r4_classical/observation_valid
+      - /r4_classical/observation
+      - /r4_classical/inference_count
+      - /r4_classical/raw_effort
+      - /r4_classical/model_effort_valid
+      - /r4_classical/line_b/attempted
+      - /r4_classical/line_b/valid
+      - /r4_classical/line_b/selected
+      - /r4_classical/line_b/duration_us
+      - /r4_classical/line_b/effort
+      - /wheel_leg/remote_fresh
+      - /wheel_leg/control_ready
+      - /wheel_leg/control_ready_blockers
+      - /wheel_leg/left_hip_joint/control_torque
+      - /wheel_leg/left_knee_joint/control_torque
+      - /wheel_leg/right_hip_joint/control_torque
+      - /wheel_leg/right_knee_joint/control_torque
+      - /wheel_leg/left_wheel/control_torque
+      - /wheel_leg/right_wheel/control_torque
+
+# Use the stock component and select its classical input layout.
+wheel_leg_chassis_controller:
+  ros__parameters:
+    classical_remote: true
+    flat_classical_only: true
+    vx_max: 0.30
+    classical_spin_enabled: true
+    spin_yaw_rate: 3.141592653589793
+    yaw_stick_rate: 0.35
+    manual_gimbal_yaw_rate_radps: 0.70
+    leg_length_rate_mps: 0.04
+    yaw_rate_max: 4.0
+    following_velocity_kp: 15.0
+    deadzone: 0.05
+    command_height_min: 0.23
+    command_height_max: 0.42
+    default_command_height: 0.305
+    height_rate: 0.3
+
+gimbal_controller:
+  ros__parameters:
+    classical_remote: true
+    flat_classical_only: true
+    upper_limit: -0.6109
+    lower_limit: 0.5236
+    yaw_manual_velocity_ff_scale: 1.0
+    yaw_manual_velocity_ff_limit: 0.5 # rad/s
+
+yaw_angle_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/yaw/control_angle_error
+    control: /gimbal/yaw/control_velocity
+    feedforward: /gimbal/yaw/manual_reference_velocity_ff
+    kp: 5.25
+    ki: 0.0
+    kd: 0.0
+
+yaw_velocity_pid_controller:
+  ros__parameters:
+    output_min: -13.016528925619838
+    output_max: 13.016528925619838
+    measurement: /gimbal/yaw/velocity_imu
+    setpoint: /gimbal/yaw/control_velocity
+    control: /gimbal/yaw/pid_control_torque
+    kp: 4.338842975206612
+    ki: 0.0
+    kd: 0.0
+
+yaw_friction_ff:
+  ros__parameters:
+    yaw_coulomb_ff: 1.900073586214
+    yaw_static_friction_ff: 2.154345703125
+    yaw_viscous_ff: 0.268394277055
+    yaw_stribeck_velocity: 0.003113460384
+    yaw_ff_velocity_smoothing: 0.05
+    # The simulated yaw joint has viscous damping and no Coulomb friction.
+    yaw_friction_ff_scale: 0.0
+    yaw_ff_torque_limit: 2.314049586777 # 0.8 N·m at the bench.
+    yaw_ff_slew_rate: 289.256198347107
+    yaw_total_torque_limit: 8.677685950413 # 3.0 N·m at the bench.
+
+pitch_angle_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/pitch/control_angle_error
+    control: /gimbal/pitch/control_velocity
+    kp: 6.0
+    ki: 0.0
+    kd: 0.0
+
+pitch_velocity_pid_controller:
+  ros__parameters:
+    output_min: -13.016528925619838
+    output_max: 13.016528925619838
+    measurement: /gimbal/pitch/velocity_imu
+    setpoint: /gimbal/pitch/control_velocity
+    control: /gimbal/pitch/control_torque
+    feedforward: /gimbal/pitch/torque_ff
+    kp: 4.338842975206612
+    ki: 0.0
+    kd: 0.0
+
+pitch_gravity_ff:
+  ros__parameters:
+    # M_link2 has a 1.2475 kg body with a COM 0.066232 m ahead of its hinge.
+    pitch_gravity_ff_gain: 2.3446
+    pitch_gravity_ff_phase: 1.5707963267948966
+
+
+flat_chassis:
+  ros__parameters:
+    calibration_confirmed: true
+    max_forward_speed_mps: 0.30
+    max_forward_acceleration_mps2: 0.30
+    vmc_preparation: true
+    roll_zero_rad: -0.09564
+    leg_encoder_offset_correction_rad: [0.0, 0.0, 0.0, 0.0]
+    spring_full_extension_m: [0.232, 0.232]
+    spring_force_scale: [1.0, 1.0]
+    supported_mass_kg: 21.04174
+    wheel_radius_m: 0.059944285079836845
+
+r4_classical_effort:
+  ros__parameters:
+    gated_output: true
+    model_path: "@ROOT@/bundle/policy.onnx"

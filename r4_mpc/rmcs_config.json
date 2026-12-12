@@ -1,0 +1,44 @@
+{
+  "state_scales": [
+    0.24,
+    0.2,
+    0.15,
+    0.15,
+    0.1,
+    0.05,
+    0.05,
+    0.045,
+    1.0,
+    2.0,
+    2.0,
+    1.25,
+    0.8,
+    0.8
+  ],
+  "input_scales": [
+    1.0,
+    1.0,
+    3.0,
+    3.0,
+    50.0,
+    50.0
+  ],
+  "input_weight": 1.0,
+  "move_weight": 30,
+  "blocks_ms": [
+    1,
+    2,
+    4,
+    8
+  ],
+  "wheel_limit_nm": 4.5,
+  "leg_motor_limit_nm": 30.0,
+  "swing_limit_nm": 15.0,
+  "radial_limits_n": [
+    -100.0,
+    300.0
+  ],
+  "solver_tolerance": 0.0002,
+  "solver_max_iter": 60,
+  "wheel_common_move_weight": 8
+}

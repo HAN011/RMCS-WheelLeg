@@ -38,7 +38,7 @@ constexpr int spring_ramp_ticks = 5;
 constexpr int preparation_ramp_ticks = 300;
 constexpr std::array wheel_forward_signs{1., -1.};
 constexpr int dm_enable_blockers = 0x780;
-constexpr double max_forward_speed = 2., max_forward_acceleration = .60;
+
 constexpr double spin_stop_rate = .15;
 
 struct LengthFeedback {
@@ -69,7 +69,7 @@ struct LengthFeedback {
 
 struct Side {
     r4_vmc::Leg leg;
-    double endpoint_speed{}, horizontal_offset{}, swing_rate{}, carrier_rate{};
+    double endpoint_speed{}, horizontal_offset{}, swing_rate{}, carrier_rate{}, length_rate{};
 };
 
 struct Feedback {
@@ -95,7 +95,12 @@ public:
                    calibration_array<2>("spring_force_scale", 1., .5, 1.5)}
         , supported_mass_{get_parameter("supported_mass_kg").as_double()}
         , wheel_radius_{get_parameter_or<double>("wheel_radius_m", .059944285079836845)}
-        , roll_zero_rad_{get_parameter_or<double>("roll_zero_rad", 0.)} {
+        , roll_zero_rad_{get_parameter_or<double>("roll_zero_rad", 0.)}
+        , max_forward_speed_{get_parameter_or<double>("max_forward_speed_mps", 2.)}
+        , max_forward_acceleration_{get_parameter_or<double>("max_forward_acceleration_mps2", .60)} {
+        if (!(max_forward_speed_ > 0. && max_forward_speed_ <= 2.)
+            || !(max_forward_acceleration_ > 0. && max_forward_acceleration_ <= .60))
+            throw std::invalid_argument("Invalid R4 longitudinal reference limits");
         if (!std::isfinite(roll_zero_rad_))
             throw std::invalid_argument("roll_zero_rad must be finite");
         if (!(supported_mass_ > 0. && supported_mass_ <= 100.)
@@ -125,6 +130,7 @@ public:
         register_input("/wheel_leg/control_ready_blockers", blockers_);
         register_input("/wheel_leg/remote_fresh", remote_fresh_);
 
+        register_output("/r4_classical/line_b/length", line_b_length_, std::array<double, 3>{});
         register_output("/r4_classical/observation", observation_, std::vector<double>(40));
         register_output("/r4_classical/observation_valid", valid_, false);
         register_output("/r4_classical/flat/state", state_output_, static_cast<int>(state_));
@@ -250,6 +256,7 @@ private:
                 Eigen::Vector3d{endpoint_rate.x, 0., endpoint_rate.z} + omega_->cross(center));
             sample.carrier_rate =
                 leg.carrier_pitch_jac[0] * dq[i] + leg.carrier_pitch_jac[1] * dq[i + 1];
+            sample.length_rate = leg.length_jac[0] * dq[i] + leg.length_jac[1] * dq[i + 1];
             sample.swing_rate = omega_->y() - leg.swing_jac[0] * dq[i] - leg.swing_jac[1] * dq[i + 1];
 
             // The encoder measures spin relative to the moving wheel carrier. Subtract
@@ -448,15 +455,16 @@ private:
         if (!spin_active_)
             spin_rate_ref_ = 0.;
         const double target_speed = spin_active_ ? 0. :
-            std::clamp(*forward_, -max_forward_speed, max_forward_speed);
+            std::clamp(*forward_, -max_forward_speed_, max_forward_speed_);
         const double new_speed = speed_ref_ + std::clamp(
-            target_speed - speed_ref_, -max_forward_acceleration * dt, max_forward_acceleration * dt);
+            target_speed - speed_ref_, -max_forward_acceleration_ * dt, max_forward_acceleration_ * dt);
         position_ref_ += std::midpoint(speed_ref_, new_speed) * dt;
         if (spin_active_)
             position_ref_ = std::clamp(position_ref_, distance_ - .25, distance_ + .25);
         speed_ref_ = new_speed;
         length_ref_ = std::clamp(length_ref_ + std::clamp(*lift_, -.04, .04) * dt,
                                  min_length_reference, max_length_reference);
+        *line_b_length_ = {length_ref_, f.sides[0].length_rate, f.sides[1].length_rate};
         const double radial = length_feedback_.force(length_ref_, mean_length(f), spin_active_);
         const double roll_force = spin_active_
             ? std::clamp(1600. * f.roll_corrected, -80., 80.) + std::clamp(12. * omega_->x(), -50., 50.)
@@ -503,7 +511,7 @@ private:
     const std::array<double, 4> offsets_;
     const r4_vmc::Calibration springs_;
     const r4_vmc::WheelMap wheel_map_;
-    const double supported_mass_, wheel_radius_, roll_zero_rad_;
+    const double supported_mass_, wheel_radius_, roll_zero_rad_, max_forward_speed_, max_forward_acceleration_;
     R4ClassicalDriveState state_ = R4ClassicalDriveState::locked;
     int arming_ticks_{}, engage_ticks_{}, preparation_ticks_{}, preparation_settled_ticks_{};
     bool preparation_ready_ = false, prepared_handoff_ = false;
@@ -532,6 +540,7 @@ private:
     OutputInterface<double> yaw_rate_reference_output_, roll_measured_output_, roll_corrected_output_;
     OutputInterface<wheel_leg::LegVector> preparation_effort_;
     OutputInterface<std::vector<double>> swing_output_;
+    OutputInterface<std::array<double, 3>> line_b_length_;
     OutputInterface<std::vector<double>> observation_, telemetry_;
 };
 

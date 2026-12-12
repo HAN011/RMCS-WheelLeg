@@ -58,6 +58,16 @@ include_directories(${PROJECT_SOURCE_DIR}/include)
 include_directories(${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(${PROJECT_NAME} librmcs-sdk nlohmann_json::nlohmann_json)
 
+set(R4_LINE_B_CODEGEN "${CMAKE_CURRENT_SOURCE_DIR}/line_b/generated")
+if(NOT EXISTS "${R4_LINE_B_CODEGEN}/line_b_generated.hpp")
+    message(FATAL_ERROR "Missing R4 MPC solver. Restore line_b/generated from this revision.")
+endif()
+file(GLOB LINE_B_SOLVER_SOURCE CONFIGURE_DEPENDS
+     "${R4_LINE_B_CODEGEN}/src/*.c" "${R4_LINE_B_CODEGEN}/*workspace.c")
+target_sources(${PROJECT_NAME} PRIVATE line_b/component.cpp line_b/native.cpp ${LINE_B_SOLVER_SOURCE})
+target_include_directories(${PROJECT_NAME} PRIVATE "${R4_LINE_B_CODEGEN}"
+    "${R4_LINE_B_CODEGEN}/inc/public" "${R4_LINE_B_CODEGEN}/inc/private")
+
 pluginlib_export_plugin_description_file(rmcs_executor plugins.xml)
 
 ament_auto_package(INSTALL_TO_SHARE data)
