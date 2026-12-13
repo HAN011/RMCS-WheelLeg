@@ -5,14 +5,14 @@ cd "$(dirname "$0")"
 root=$PWD
 case "${1:-}" in
     hil|hil-locked) template=hil; export ROS_LOCALHOST_ONLY=1 ;;
-    vehicle-locked|vehicle-confirmed)
-        template=vehicle
+    vehicle-locked|vehicle-confirmed|ethercat-locked)
+        template=${1%-*}
         if pgrep -x rmcs_executor >/dev/null; then
             echo "Another executor is running" >&2
             exit 1
         fi
         ;;
-    *) echo "Usage: $0 hil|hil-locked|vehicle-locked|vehicle-confirmed" >&2; exit 2 ;;
+    *) echo "Usage: $0 hil|hil-locked|vehicle-locked|vehicle-confirmed|ethercat-locked" >&2; exit 2 ;;
 esac
 sha256sum --quiet -c SHA256SUMS >&2
 source /opt/ros/jazzy/setup.bash
@@ -30,6 +30,8 @@ root, run = map(Path, sys.argv[1:3])
 template, mode = sys.argv[3:]
 cfg = yaml.safe_load((root / (template+".yaml")).read_text())
 flat = cfg["flat_chassis"]["ros__parameters"]
+if template == "ethercat" and cfg["wheel_leg"]["ros__parameters"]["receive_only"] is not True:
+    raise ValueError("EtherCAT must remain receive-only")
 flat["calibration_confirmed"] = mode in ("hil", "vehicle-confirmed")
 cfg["r4_classical_effort"]["ros__parameters"]["model_path"] = str(root/"bundle/policy.onnx")
 if template == "hil":

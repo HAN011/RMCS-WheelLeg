@@ -6,6 +6,7 @@ mkdir "$out"
 out=$(realpath "$out")
 cd "$(dirname "$0")"
 sha256sum --quiet -c inputs.sha256
+python3 ethercat_profile.py > "$out/ethercat.yaml"
 cp -R bundle hil.yaml vehicle.yaml rmcs_config.json inputs.sha256 run.sh check_log.py "$out/"
 cp ../rmcs_ws/src/rmcs_core/line_b/generated/LICENSE "$out/LICENSE.OSQP"
 if [[ -f source-revision.txt ]]; then

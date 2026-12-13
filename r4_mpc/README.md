@@ -2,6 +2,12 @@
 
 此分支在 R10 的 RMCS 主仓库 `34ef389` 上接入 Line B `f6ac1cf`。预测模型与参数来自 `29cf542` 的 `mujoco/line_b/results/tracking/generated-damped`，使用标称零附加传输延迟和七个腿长工作点。生成的 OSQP C 代码、模型常数和 R10 备用 ONNX 均已入库。构建时无需 Python 求解器。修改 rmcs_config.json 本身不会更新编译进库的矩阵，需在模型工作树重新生成并复核清单。
 
+## EtherCAT 只接收配置
+
+本分支合入了 `ddfbd03` 的 EtherCAT 插件。打包时由 `ethercat_profile.py` 组合 EtherCAT 底盘配置和 MPC 控制配置，生成独立的 `ethercat.yaml`。可在仓库根目录用 `python3 r4_mpc/ethercat_profile.py` 离线检查配置，不访问硬件。新构建应核对 CMake 缓存中 `RMCS_ENABLE_ULTRA_ETHERCAT=ON` 和 SDK 的 EtherCAT 支持。
+
+新增的 `ethercat-locked` 模式保留标定锁和只接收设置，使用被动航向反馈，不加载云台控制器。此模式仍会占用网口并交换周期数据。MPC 组件会加载，锁定时不会接管。该配置未通过实机验收，未提供 EtherCAT 动力模式。现有 vehicle 模式仍对应原 USB 硬件。
+
 ## 构建与打包
 
 在 Linux x86_64 的 RMCS ROS 2 Jazzy 开发环境执行，使用 GCC 14、Python 3 和 PyYAML。已有工作树带 fast_tf 与 rmcs_rl。新克隆时只需初始化这两个子模块，版本分别为 713e2a4、f433332。以下命令从 RMCS 仓库根目录运行。
