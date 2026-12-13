@@ -1,0 +1,113 @@
+# Flat chassis with calibration lock. Match all calibration values to the vehicle before enabling.
+rmcs_executor:
+  ros__parameters:
+    update_rate: 1000.0
+    components:
+      - rmcs_core::hardware::R4Ethercat -> wheel_leg
+      - rmcs_core::controller::chassis::WheelLegChassisController -> wheel_leg_chassis_controller
+      - rmcs_core::controller::chassis::WheelLegStateEstimator -> wheel_leg_state_estimator
+      - rmcs_core::controller::chassis::R4ClassicalChassisController -> flat_chassis
+      - rmcs_rl::R4ClassicalEffort -> r4_classical_effort
+      - rmcs_core::controller::chassis::R4ClassicalTorqueGate -> flat_torque_gate
+      - rmcs_rl::StateMirror -> flat_mirror
+      - rmcs_core::debug::ValueCollector -> value_collector
+
+wheel_leg:
+  ros__parameters:
+    ethercat_interface_bottom_board: enp2s0
+    receive_only: true
+    yaw_motor_zero_point: 58379
+    dm_arming_timeout_ms: 100.0
+    require_dm_arming_ack: true
+    alternate_leg_can: true
+    motor_feedback_timeout_ms: 20.0
+
+wheel_leg_chassis_controller:
+  ros__parameters:
+    yaw_rate_max: 4.0
+    following_velocity_kp: 15.0
+    deadzone: 0.05
+    command_height_min: 0.23
+    command_height_max: 0.42
+    default_command_height: 0.305
+    height_rate: 0.3
+    classical_remote: true
+    flat_classical_only: true
+    vx_max: 0.30
+    spin_yaw_rate: 9.42477796076938
+    yaw_stick_rate: 0.35
+    manual_gimbal_yaw_rate_radps: 0.70
+    leg_length_rate_mps: 0.04
+
+flat_chassis:
+  ros__parameters:
+    calibration_confirmed: false
+    vmc_preparation: true
+    leg_encoder_offset_correction_rad: [0.0, 0.0, 0.0, 0.0]
+    spring_full_extension_m: [0.232, 0.232]
+    spring_force_scale: [1.0, 1.0]
+    supported_mass_kg: 21.04174
+    wheel_radius_m: 0.059944285079836845
+
+r4_classical_effort:
+  ros__parameters:
+    gated_output: true
+    model_path: models/r4_classical/policy.onnx
+
+flat_mirror:
+  ros__parameters:
+    topic_prefix: /r4_classical/telemetry
+    frame_id: base_link
+    rate: 50.0
+    values:
+      flat:
+        feedback: /r4_classical/flat/feedback
+        state: /r4_classical/flat/state
+        drive_active: /r4_classical/flat/drive_active
+        vmc_valid: /r4_classical/flat/vmc_valid
+        preparation_ready: /r4_classical/flat/preparation_ready
+        swing: /r4_classical/flat/swing
+      gimbal:
+        yaw: /gimbal/yaw/angle
+      chassis:
+        angular_velocity: /wheel_leg/imu/angular_velocity
+        blockers: /wheel_leg/control_ready_blockers
+        remote_fresh: /wheel_leg/remote_fresh
+        left_switch: /remote/switch/left
+        right_switch: /remote/switch/right
+
+value_collector:
+  ros__parameters:
+    csv_path: /tmp/r4-classical-ethercat-<timestamp>.csv
+    write_interval: 1
+    flush_interval: 1000
+    signals:
+      - /predefined/update_count
+      - /gimbal/yaw/angle
+      - /r4_classical/flat/state
+      - /r4_classical/flat/drive_active
+      - /r4_classical/flat/engage
+      - /r4_classical/flat/vmc_valid
+      - /r4_classical/flat/preparation_ready
+      - /r4_classical/flat/swing
+      - /r4_classical/flat/feedback
+      - /r4_classical/observation_valid
+      - /r4_classical/observation
+      - /r4_classical/inference_count
+      - /r4_classical/raw_effort
+      - /wheel_leg/remote_fresh
+      - /wheel_leg/imu/last_steady_ns
+      - /wheel_leg/left_hip_joint/feedback_steady_ns
+      - /wheel_leg/left_knee_joint/feedback_steady_ns
+      - /wheel_leg/right_hip_joint/feedback_steady_ns
+      - /wheel_leg/right_knee_joint/feedback_steady_ns
+      - /wheel_leg/left_wheel/feedback_steady_ns
+      - /wheel_leg/right_wheel/feedback_steady_ns
+      - /wheel_leg/control_ready
+      - /wheel_leg/control_ready_blockers
+      - /wheel_leg/left_hip_joint/control_torque
+      - /wheel_leg/left_knee_joint/control_torque
+      - /wheel_leg/right_hip_joint/control_torque
+      - /wheel_leg/right_knee_joint/control_torque
+      - /wheel_leg/left_wheel/control_torque
+      - /wheel_leg/right_wheel/control_torque
