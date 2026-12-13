@@ -45,7 +45,10 @@ class MyLaunchDescriptionEntity(LaunchDescriptionEntity):
                             "config",
                             robot_name + ".yaml",
                         ),
-                        allow_substs=robot_name == "r4-r10-u10000-handoff",
+                        allow_substs=robot_name in (
+                            "r4-r10-u10000-handoff",
+                            "r4-r10-u10000-handoff-ethercat",
+                        ),
                     ),
                 ],
                 respawn=True,
