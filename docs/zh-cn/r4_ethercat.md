@@ -31,11 +31,17 @@
 
 ## 独立航向编码器
 
-两个 EtherCAT 入口都显式设置 `poll_heading_encoder: true`，省略时默认关闭。主控制入口每拍附带一次状态读取，2 kHz 失能试验仅在右侧时隙附带读取，目标均为 1 kHz。使用已有的只读状态请求，不发送航向驱动指令。`receive_only: true` 时不发查询，也不发轮腿指令。
+两个 EtherCAT 入口都显式设置 `poll_heading_encoder: true`，省略时默认关闭。主控制入口每拍附带一次状态读取，2 kHz 失能试验仅在右侧时隙附带读取，目标均为 1 kHz。默认使用已有的只读状态请求。`receive_only: true` 时不发查询，也不发轮腿指令。
 
 `/wheel_leg/heading/` 下的 `request_sequence` 统计主机已打包的请求，`can3_sequence` 统计 CAN3 回调，`id_sequence` 统计其中匹配标准 ID 的帧。仅含角度的有效数据帧更新 `feedback_sequence` 和 `feedback_steady_ns`。这些计数分别采样，单拍可能不同步。断线时接收时间清零。无样本或超时会置位 `control_ready_blockers` 的第 12 位（从 0 起算），默认有效期 20 ms。
 
 `/gimbal/yaw/raw_angle` 为原始计数，`/gimbal/yaw/angle` 为按零点换算的弧度值。未收到有效帧时也可能有数值，分析时应核对有效位和接收时间。
+
+## 云台当前位置保持
+
+默认入口只读取航向编码器。实车配置可设置 `wheel_leg.gimbal_hold_enabled: true`，同时指定 `board_serial_gimbal_board` 与 `pitch_motor_zero_point`。偏航沿用 EtherCAT 底板，俯仰沿用原 USB 云台板。双轴在遥控有效、控制已使能、底盘驱动激活时捕获当前相对角度，并在驱动接口各限制到 ±1.0 N·m。首次使能前只读取两轴状态。使能撤销或角度反馈超时后连续发送零电流。轴反馈超时后须退出使能再恢复。
+
+`/gimbal/{yaw,pitch}/drive_phase` 记录驱动阶段（0 失能、1 清错、2 使能中、3 工作）。`/gimbal/{yaw,pitch}/hold_current_raw` 记录主机打包的电流字段。编码器角度和电机回报力矩仍独立记录。
 
 ## SDK 与构建
 
