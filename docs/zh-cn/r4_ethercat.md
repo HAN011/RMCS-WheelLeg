@@ -2,11 +2,15 @@
 
 入口为 `r4-r10-u10000-handoff-ethercat.yaml`。以 RMCS 上游 `a78ab876e97420f44ffafbc0532a52b7b1edacd5` 的 `WheelLeg::ChassisBoard` 为六轴收发和 IMU 回调的参考。本线保留独立的 `R4Ethercat` 组件，R10 与 u10000 的观测、力矩门控、切换逻辑及原 USB 入口不变。主循环 1 kHz，RL 策略 50 Hz。
 
-**默认入口会发帧**。`receive_only: false` 配合 `calibration_confirmed: false`，每拍两轮电流为零，四腿发送失能命令。该模式会改变电机状态，不可与其他主站同时使用。需要纯监听时保留 `receive_only: true`，此时不发送电机命令，但 EtherCAT 主站依然占用网口并交换周期数据。未配置 `receive_only` 时组件默认只接收。
+**默认入口会发帧**。`receive_only: false` 配合 `calibration_confirmed: false`，每拍两轮电流为零，四腿在发送拍一起发送失能命令。该模式会改变电机状态，不可与其他主站同时使用。需要纯监听时保留 `receive_only: true`，此时不发送电机命令，但 EtherCAT 主站依然占用网口并交换周期数据。未配置 `receive_only` 时组件默认只接收。
+
+## 同步周期
+
+`wheel_leg.leg_command_divider` 只取 1 或 2。默认 1 沿用上游的每拍四腿同发。值为 2 时，在 1 kHz 主循环下四腿每两拍同步发送，轮指令和接收处理仍为 1 kHz。左右不交替。重连后的首拍发送全部四腿，出现新的失能请求时立即发送，随后重新计算间隔。
 
 ## 六轴接口
 
-| 通道 | 每拍发送 | 接收与发布 |
+| 通道 | 发送内容 | 接收与发布 |
 | --- | --- | --- |
 | CAN0 | 两轮共用一帧，其余槽位补零 | 左、右轮分别发布在索引 4、5 |
 | CAN1 | 左髋、右髋各一帧 | 左、右髋分别发布在索引 0、2 |
@@ -14,7 +18,7 @@
 
 - 沿用上游四腿同拍发送顺序，移除本插件的左右轮询。收发共用通道映射。接收时按总线和主站 ID 匹配，忽略扩展帧、远程帧、非 8 字节帧和设备 ID 错误的腿反馈。两轮沿用 15.62 减速比。腿侧保持力矩接口。
 - 仅适配底盘六轴。保留本线被动航向反馈、遥控时效检查、使能回执和独立的 20 ms 反馈检查。保留 SDK 版本校验。收发和只接收均支持后台重连，重连时清空有效时间，板时钟和姿态滤波重新初始化。
-- `/wheel_leg/ethercat/tx_sequence` 在下一拍反映已完成打包的五帧批次数，无法证明实际总线送达。六轴 `feedback_sequence` 和 `feedback_steady_ns` 反映主机收到的有效反馈。断连时清零时间戳，序号继续累计。`feedback_available` 代表本次连接已收到全部六轴反馈，`feedback_fresh` 还要求六轴均在有效期内。
+- `/wheel_leg/ethercat/tx_sequence` 在下一拍反映含轮指令的批次数，`/wheel_leg/ethercat/leg_tx_sequence` 只计含四腿指令的批次。两者都无法证明总线送达。六轴 `feedback_sequence` 和 `feedback_steady_ns` 反映主机收到的有效反馈。断连时清零时间戳，序号继续累计。`feedback_available` 代表本次连接已收到全部六轴反馈，`feedback_fresh` 还要求六轴均在有效期内。
 - `/wheel_leg/imu/last_steady_ns` 和 `sequence` 统计收到的陀螺仪样本，包括板时钟尚未建立时的样本。`filtered_steady_ns` 和 `filtered_sequence` 只统计成功更新姿态的样本。两个时间戳均须有效。`chassis_imu_gyro_bias_rad_per_sec` 在传感器坐标系扣除，默认全零，沿用本线安装标定设置。配置不直接套用其他车辆的标定值。
 
 ## SDK 与构建

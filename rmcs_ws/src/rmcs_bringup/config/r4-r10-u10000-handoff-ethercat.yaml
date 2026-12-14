@@ -20,8 +20,9 @@ wheel_leg:
     ethercat_interface_bottom_board: "en[op]*"
     # Sensor frame, rad/s. Leave zero until calibrated for this installation.
     chassis_imu_gyro_bias_rad_per_sec: [0.0, 0.0, 0.0]
-    # One wheel frame and all four DM frames per tick. True suppresses motor frames.
+    # Wheels every tick. Send all four legs together every 1 or 2 ticks.
     receive_only: false
+    leg_command_divider: 1
     yaw_motor_zero_point: 58379
     dm_arming_timeout_ms: 100.0
     require_dm_arming_ack: true
@@ -215,3 +216,4 @@ value_collector:
       - /wheel_leg/right_knee_joint/control_torque
       - /wheel_leg/left_wheel/control_torque
       - /wheel_leg/right_wheel/control_torque
+      - /wheel_leg/ethercat/leg_tx_sequence

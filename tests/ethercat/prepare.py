@@ -57,10 +57,13 @@ for model in ("r4-r10/policy.onnx", "R4-u10000-flat.onnx"):
     assert path.is_file() and str(path) in cfg
 assert "receive_only: false" in cfg and "calibration_confirmed: false" in cfg
 assert "alternate_leg_can" not in cfg
-for mode in ["exchange", "passive"]:
+for mode in ["exchange", "sync500", "passive"]:
     test = cfg.replace("en[op]*", "offline_only").replace(
         "/tmp/r4-r10-u10000-ethercat-<timestamp>.csv", str(out / (mode + ".csv")))
     assert "offline_only" in test and str(out / (mode + ".csv")) in test
+    if mode == "sync500":
+        test = test.replace("leg_command_divider: 1", "leg_command_divider: 2")
+        assert "leg_command_divider: 2" in test
     if mode == "passive":
         test = test.replace("receive_only: false", "receive_only: true")
     for joint in ["left_hip_joint", "left_knee_joint", "right_hip_joint", "right_knee_joint"]:

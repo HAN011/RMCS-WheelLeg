@@ -10,14 +10,14 @@ def check(mode):
     passive = mode == "passive"
     log = Path(mode + ".log").read_text()
     assert "Synthetic retry" in log and log.count("OfflineBoard opened") >= 2
-    assert "resolved 75 of 75 signals" in log
+    assert "resolved 76 of 76 signals" in log
     legs = ["left_hip_joint", "left_knee_joint", "right_hip_joint", "right_knee_joint"]
     motors = legs + ["left_wheel", "right_wheel"]
     with open(mode + ".csv") as stream:
         rows = list(csv.DictReader(stream))
     assert len(rows) > 1500
     baseline = 0x780 | (0x200f if passive else 0)
-    tx = 0
+    tx = leg_tx = 0
     acc = 0
     sessions = 0
     masks = set()
@@ -31,6 +31,7 @@ def check(mode):
         mask = value("control_ready_blockers")
         masks.add(mask)
         assert value("ethercat/tx_sequence") == tx
+        assert value("ethercat/leg_tx_sequence") == leg_tx
         assert not any(value(k) for k in ["control_ready", "dm_control_ready", "rl/action_applied"])
         assert all(float(row["/r4_classical/flat/" + k]) == 0 for k in
                    ["drive_active", "engage", "rl_requested", "rl_blend"])
@@ -55,19 +56,21 @@ def check(mode):
         assert value("ethercat/reconnect_count") == sessions - 1
         assert value("feedback_available") == (tick > 1 and not passive)
         assert value("feedback_fresh") == (mask & 0x3f == 0)
+        due = not passive and (mode != "sync500" or tick % 2 == 1)
+        leg_tx += int(due)
         for name, index in zip(legs, [1, 3, 2, 4]):
             assert value(name + "/feedback_sequence") == counts[name], (name, tick)
             if not passive and tick > 1:
                 expected = math.pi * (1 - 2 * ((120 + index) << 8) / 65535)
                 assert math.isclose(float(row["/wheel_leg/" + name + "/angle"]), expected)
-            if not passive and not 100 * index <= tick < 100 * index + 60:
+            if due and not 100 * index <= tick < 100 * index + 60:
                 counts[name] += 1
         tx += int(not passive)
     assert sessions >= 2 and baseline in masks
     for bit in ([5, 12] if passive else [0, 1, 2, 3, 5, 12]):
         assert baseline | (1 << bit) in masks, (bit, masks)
     assert all(bool(m & (1 << 13)) == passive for m in masks)
-    print(f"PASS {mode}: {len(rows)} ticks, {tx} complete batches, {sessions} sessions")
+    print(f"PASS {mode}: {len(rows)} ticks, {tx} wheel batches, {leg_tx} leg batches, {sessions} sessions")
     print("Accepted leg feedback (LH, LK, RH, RK):", list(counts.values()), "(last batch pending)")
 
 

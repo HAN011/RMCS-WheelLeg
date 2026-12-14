@@ -16,6 +16,7 @@ struct OfflineBoard {
     using View = Callback::View;
     Callback& cb;
     const bool passive = std::getenv("R4_TEST_PASSIVE") != nullptr;
+    const bool half_rate = std::getenv("R4_TEST_SYNC500") != nullptr;
     unsigned tick = 0;
     bool tx_check = false;
     unsigned batches = 0;
@@ -67,7 +68,7 @@ struct OfflineBoard {
         }
 
         ~Builder() {
-            if (frames != 5)
+            if (frames != (board.half_rate && board.tick % 2 == 0 ? 1U : 5U))
                 std::abort();
             ++board.batches;
         }

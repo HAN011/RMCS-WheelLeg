@@ -64,6 +64,7 @@ private:
         ChassisBoard(
             R4Ethercat& wheel_leg, rmcs_executor::Component& command, std::string_view interface)
             : receive_only_(wheel_leg.get_parameter_or<bool>("receive_only", true))
+            , leg_divider_(wheel_leg.get_parameter_or<int>("leg_command_divider", 1))
             , interface_(resolve_ethercat_interface(interface))
             , logger_(wheel_leg.get_logger())
             , chassis_left_wheel_motor_(wheel_leg, command, "/wheel_leg/left_wheel")
@@ -81,6 +82,9 @@ private:
               }
             , bmi088_(std::in_place, imu_config_) {
             using namespace device;
+
+            if (leg_divider_ != 1 && leg_divider_ != 2)
+                throw std::invalid_argument("leg_command_divider must be 1 or 2");
 
             wheel_leg.register_output(
                 "/wheel_leg/imu/acceleration", imu_acceleration_, Eigen::Vector3d::Zero());
@@ -154,6 +158,8 @@ private:
             wheel_leg.register_output(
                 "/wheel_leg/ethercat/tx_sequence", tx_sequence_, std::uint64_t{0});
             wheel_leg.register_output(
+                "/wheel_leg/ethercat/leg_tx_sequence", leg_tx_sequence_, std::uint64_t{0});
+            wheel_leg.register_output(
                 "/wheel_leg/ethercat/reconnect_count", reconnect_count_, std::uint64_t{0});
             wheel_leg.register_output("/wheel_leg/remote_fresh", remote_fresh_, false);
             wheel_leg.register_output("/wheel_leg/control_ready", control_ready_, false);
@@ -200,6 +206,9 @@ private:
             gyro_feedback_.publish(*connected_);
             filtered_feedback_.publish(*connected_);
             *tx_sequence_ = tx_count_;
+            *leg_tx_sequence_ = leg_tx_count_;
+            if (!*connected_)
+                skip_legs_ = false;
             accel_feedback_.publish(*connected_);
             if (*connected_) {
                 if (const auto snapshot = bmi088_->snapshot()) {
@@ -226,6 +235,12 @@ private:
                 return;
             using namespace device;
 
+            // Keep the wheel frame at executor rate. Never defer a new disable request.
+            unsigned enabled_mask = 0;
+            for (const auto& leg : leg_channels_)
+                if (std::isfinite(leg.motor.control_torque()))
+                    enabled_mask |= 1U << leg.feedback_index;
+            const bool send_legs = !skip_legs_ || (last_enabled_mask_ & ~enabled_mask) != 0;
             {
                 auto builder = board_->start_transmit();
                 builder.can_transmit(
@@ -237,11 +252,18 @@ private:
                              chassis_right_wheel_motor_.generate_command(),
                              CanPacket8::PaddingQuarter{}, CanPacket8::PaddingQuarter{}}
                              .as_bytes()});
-                for (const auto& leg : leg_channels_)
-                    builder.can_transmit(
-                        leg.bus, {.can_id = leg.motor.send_id(),
-                                  .can_data = leg.motor.generate_command().as_bytes()});
+                if (send_legs) {
+                    for (const auto& leg : leg_channels_)
+                        builder.can_transmit(
+                            leg.bus, {.can_id = leg.motor.send_id(),
+                                      .can_data = leg.motor.generate_command().as_bytes()});
+                }
             }
+            if (send_legs) {
+                ++leg_tx_count_;
+                last_enabled_mask_ = enabled_mask;
+            }
+            skip_legs_ = leg_divider_ == 2 && send_legs;
             ++tx_count_;
         }
 
@@ -489,6 +511,9 @@ private:
         };
 
         const bool receive_only_;
+        const int leg_divider_;
+        bool skip_legs_ = false;
+        unsigned last_enabled_mask_ = 0;
         const std::string interface_;
         rclcpp::Logger logger_;
         std::atomic<std::uint64_t> heading_ns_{0};
@@ -514,8 +539,8 @@ private:
         std::array<Feedback, 6> motor_feedback_;
         Feedback gyro_feedback_, filtered_feedback_, accel_feedback_;
         OutputInterface<bool> available_, fresh_, dm_ready_, dr16_fresh_, connected_;
-        OutputInterface<std::uint64_t> reconnect_count_, tx_sequence_;
-        std::uint64_t tx_count_ = 0;
+        OutputInterface<std::uint64_t> reconnect_count_, tx_sequence_, leg_tx_sequence_;
+        std::uint64_t tx_count_ = 0, leg_tx_count_ = 0;
 
         device::LkMotor heading_;
         device::Dr16 dr16_;
