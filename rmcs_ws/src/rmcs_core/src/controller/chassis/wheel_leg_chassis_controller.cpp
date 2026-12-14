@@ -189,8 +189,7 @@ private:
         const auto rotated = Eigen::Rotation2Dd{*gimbal_yaw_angle_} * xy;
         double yaw = 0.;
         if (*control_mode_ == rmcs_msgs::ChassisMode::STEP_DOWN)
-            yaw = following_velocity_controller_.update(
-                std::remainder(*gimbal_yaw_angle_, 2. * std::numbers::pi));
+            yaw = following_yaw_rate();
         else if (*control_mode_ == rmcs_msgs::ChassisMode::AUTO)
             yaw = std::clamp(
                       (classical_remote_ ? 0. : channel(right_->y())) + keyboard_->a - keyboard_->d,
@@ -198,6 +197,11 @@ private:
                 * yaw_stick_rate_;
         control_velocity_->vector =
             Eigen::Vector3d{std::clamp(rotated.x() * vx_max_, -vx_max_, vx_max_), 0., yaw};
+    }
+
+    double following_yaw_rate() {
+        return following_velocity_controller_.update(
+            std::remainder(*gimbal_yaw_angle_, 2. * std::numbers::pi));
     }
 
     void update_height_command() {
@@ -240,6 +244,7 @@ private:
         register_output("/r4_classical/remote/emergency_stop", emergency_stop_, false);
         register_output("/r4_classical/remote/forward_mps", classical_forward_, 0.);
         register_output("/r4_classical/remote/gimbal_yaw_rate_radps", gimbal_yaw_rate_, 0.);
+        register_output("/r4_classical/remote/rl_yaw_rate_radps", rl_yaw_rate_, 0.);
         register_output("/r4_classical/remote/leg_length_rate_mps", leg_rate_, 0.);
         register_output("/r4_classical/remote/spin_rate_radps", spin_rate_, 0.);
         register_output("/r4_classical/remote/climb_request_count", climb_requests_, std::size_t{0});
@@ -262,6 +267,14 @@ private:
             ? std::clamp(channel(left_stick_->y()) * manual_gimbal_yaw_rate_ + keyboard_yaw,
                          -manual_gimbal_yaw_rate_, manual_gimbal_yaw_rate_)
             : 0.;
+        // In the default mode RL follows the measured gimbal heading. The Z toggle
+        // restores direct keyboard yaw without changing the LQR gimbal controls.
+        *rl_yaw_rate_ = 0.;
+        if (flat) {
+            *rl_yaw_rate_ = mode == ChassisMode::AUTO
+                ? following_yaw_rate()
+                : yaw_stick_rate_ * (static_cast<int>(keyboard_->a) - static_cast<int>(keyboard_->d));
+        }
         *leg_rate_ = flat || spin ? -channel(right_->y()) * leg_length_rate_ : 0.;
         *spin_rate_ = spin ? velocity.z() : 0.;
         if (!flat_classical_only_ && flat && keyboard_->b && !last_keyboard_.b)
@@ -287,7 +300,7 @@ private:
     OutputInterface<std::size_t> jump_request_count_, reset_count_;
 
     OutputInterface<bool> classical_enabled_, emergency_stop_;
-    OutputInterface<double> classical_forward_, gimbal_yaw_rate_, leg_rate_, spin_rate_;
+    OutputInterface<double> classical_forward_, gimbal_yaw_rate_, rl_yaw_rate_, leg_rate_, spin_rate_;
     OutputInterface<std::size_t> climb_requests_;
 
     double vx_max_, spin_yaw_rate_, yaw_stick_rate_, yaw_rate_max_, deadzone_;

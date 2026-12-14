@@ -106,6 +106,7 @@ rl_bridge:
 wheel_leg_controller:
   ros__parameters:
     gated_output: true
+    default_gimbal_follow: true
     r4_u10000_flat: true
     jump_apex: 0.46
     # Training outcome deadline is episode-relative; request starts at 0.6--1.0 s.

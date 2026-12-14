@@ -45,6 +45,12 @@
 
 `/gimbal/{yaw,pitch}/drive_phase` 记录驱动阶段（0 失能、1 清错、2 使能中、3 工作）。`/gimbal/{yaw,pitch}/command_current_raw` 记录主机打包的电流字段。`/gimbal/manual_feedback_fresh` 反映两轴角度及云台姿态的反馈有效性。
 
+## u10000 RL 默认跟随
+
+R10/u10000 的接管配置设置 `wheel_leg_controller.default_gimbal_follow: true`。右拨杆上拨进入 RL 后，默认把实测云台偏航误差换算成策略的底盘角速度指令，沿用 `following_velocity_kp` 和 `yaw_rate_max`。按 Z 可切至 A/D 直接转向，再按 Z 恢复默认跟随。LQR 仍使用原来的航向跟踪和操作逻辑。
+
+`/r4_classical/remote/rl_yaw_rate_radps` 为遥控层请求，`/wheel_leg/rl/input/command/z` 为 CSV 中送入策略的角速度指令，单位均为 rad/s。
+
 ## SDK 与构建
 
 `07342559` 是之前车端核心库的 SHA-256 前缀，用于标识已回读的 SDK 来源。协议源码以本次指定的 `a78ab87` 为准。

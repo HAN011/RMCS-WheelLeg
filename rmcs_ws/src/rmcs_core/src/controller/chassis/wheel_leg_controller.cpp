@@ -58,6 +58,11 @@ public:
         register_input(gated_output_ ? "/r4_classical/flat/rl_requested" : "/chassis/control_enable",
                        control_enable_);
         register_input("/chassis/control_velocity", control_velocity_);
+        if (node::param_or("default_gimbal_follow", false)) {
+            if (!gated_output_)
+                throw std::invalid_argument("Default gimbal follow requires gated flat RL");
+            register_input("/r4_classical/remote/rl_yaw_rate_radps", rl_yaw_rate_);
+        }
         register_input("/chassis/control_height", control_height_);
         register_input("/chassis/control_mode", control_mode_);
         register_input("/chassis/reset_count", reset_count_);
@@ -320,12 +325,17 @@ private:
                 : std::clamp(
                       control_velocity_->vector.x(), -wheel_leg::jump_policy::kForwardLimit,
                       wheel_leg::jump_policy::kForwardLimit);
+        const double yaw_rate = rl_yaw_rate_.ready() ? *rl_yaw_rate_ : control_velocity_->vector.z();
+        if (!std::isfinite(yaw_rate)) {
+            fail("invalid policy yaw-rate command");
+            return;
+        }
         *policy_command_ = Eigen::Vector3d{
             vx, 0.,
             r4_flat_ && rmcs_msgs::is_spining(*control_mode_)
                 ? 0.
                 : std::clamp(
-                      control_velocity_->vector.z(), -wheel_leg::jump_policy::kYawLimit,
+                      yaw_rate, -wheel_leg::jump_policy::kYawLimit,
                       wheel_leg::jump_policy::kYawLimit)};
         const double step = wheel_leg::jump_policy::kHeightRate / *policy_rate_;
         *policy_height_ += std::clamp(
@@ -459,6 +469,7 @@ private:
     InputInterface<bool> control_ready_;
     InputInterface<bool> control_enable_;
     InputInterface<rmcs_description::BaseLink::DirectionVector> control_velocity_;
+    InputInterface<double> rl_yaw_rate_;
     InputInterface<double> control_height_;
     InputInterface<rmcs_msgs::ChassisMode> control_mode_;
     InputInterface<std::size_t> reset_count_, jump_request_count_, update_count_;
