@@ -3,18 +3,25 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
-#include <cstdint>
 #include <cstddef>
+#include <cstdint>
+#include <fnmatch.h>
+#include <format>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <net/if.h>
 #include <numbers>
+#include <optional>
+#include <semaphore>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
-
+#include <vector>
 
 #include <eigen3/Eigen/Geometry>
 #include <librmcs/board/rmcs_board_ultra.hpp>
@@ -57,6 +64,8 @@ private:
         ChassisBoard(
             R4Ethercat& wheel_leg, rmcs_executor::Component& command, std::string_view interface)
             : receive_only_(wheel_leg.get_parameter_or<bool>("receive_only", true))
+            , interface_(resolve_ethercat_interface(interface))
+            , logger_(wheel_leg.get_logger())
             , chassis_left_wheel_motor_(wheel_leg, command, "/wheel_leg/left_wheel")
             , chassis_right_wheel_motor_(wheel_leg, command, "/wheel_leg/right_wheel")
             , chassis_left_hip_motor_(wheel_leg, command, "/wheel_leg/left_hip_joint")
@@ -64,13 +73,13 @@ private:
             , chassis_left_knee_motor_(wheel_leg, command, "/wheel_leg/left_knee_joint")
             , chassis_right_knee_motor_(wheel_leg, command, "/wheel_leg/right_knee_joint")
             , heading_(wheel_leg, command, "/gimbal/yaw")
-            , bmi088_(
-                  device::Bmi088Ekf::Config{
-                      .body_to_sensor =
-                          Eigen::AngleAxisd{std::numbers::pi, Eigen::Vector3d::UnitY()}
-                              .toRotationMatrix(),
-                      .sensor_position_body = {0.0, 0.0, -0.124},
-                  }) {
+            , imu_config_{
+                  .body_to_sensor = Eigen::AngleAxisd{std::numbers::pi, Eigen::Vector3d::UnitY()}
+                                        .toRotationMatrix(),
+                  .sensor_position_body = {0.0, 0.0, -0.124},
+                  .gyro_bias_rad_per_sec = load_gyro_bias(wheel_leg),
+              }
+            , bmi088_(std::in_place, imu_config_) {
             using namespace device;
 
             wheel_leg.register_output(
@@ -134,23 +143,41 @@ private:
                                                     "right_hip_joint", "right_knee_joint",
                                                     "left_wheel",      "right_wheel"};
             for (std::size_t i = 0; i < joints.size(); ++i)
-                wheel_leg.register_output(
-                    "/wheel_leg/" + joints[i] + "/feedback_steady_ns", motor_feedback_ns_[i],
-                    std::uint64_t{0});
+                motor_feedback_[i].bind(wheel_leg, "/wheel_leg/" + joints[i] + "/feedback_");
+            gyro_feedback_.bind(wheel_leg, "/wheel_leg/imu/", "last_steady_ns");
+            accel_feedback_.bind(wheel_leg, "/wheel_leg/imu/acceleration_");
+            wheel_leg.register_output("/wheel_leg/feedback_available", available_, false);
+            wheel_leg.register_output("/wheel_leg/feedback_fresh", fresh_, false);
+            wheel_leg.register_output("/wheel_leg/dm_control_ready", dm_ready_, false);
+            wheel_leg.register_output("/wheel_leg/dr16_fresh", dr16_fresh_, false);
+            wheel_leg.register_output("/wheel_leg/ethercat/connected", connected_, false);
             wheel_leg.register_output(
-                "/wheel_leg/imu/last_steady_ns", imu_feedback_ns_, std::uint64_t{0});
+                "/wheel_leg/ethercat/reconnect_count", reconnect_count_, std::uint64_t{0});
             wheel_leg.register_output("/wheel_leg/remote_fresh", remote_fresh_, false);
             wheel_leg.register_output("/wheel_leg/control_ready", control_ready_, false);
             wheel_leg.register_output("/wheel_leg/control_ready_blockers", ready_blockers_, 0);
 
             wheel_leg.remote_control_->register_dr16(&dr16_);
-            if (interface.empty() || interface.find_first_of("*?[]/ ") != std::string_view::npos)
-                throw std::invalid_argument("Expected a dedicated EtherCAT interface name");
-            board_ = std::make_unique<librmcs::board::RmcsBoardUltra>(
-                librmcs::board::EthercatOptions{.interface = interface}, *this);
+            open_board();
+            if (receive_only_)
+                reconnect_thread_ =
+                    std::jthread([this](std::stop_token stop) { reconnect_loop(stop); });
+        }
+
+        ~ChassisBoard() override {
+            if (reconnect_thread_.joinable()) {
+                reconnect_thread_.request_stop();
+                reconnect_request_.release();
+                reconnect_thread_.join();
+            }
+            board_.reset();
         }
 
         void update() {
+            // The worker owns the board and filter exclusively during a receive-only reconnect.
+            const bool reconnecting = reconnecting_.load(std::memory_order_acquire);
+            *connected_ = !reconnecting && board_->connected();
+            *reconnect_count_ = reconnects_.load(std::memory_order_relaxed);
             chassis_left_wheel_motor_.update_status();
             chassis_right_wheel_motor_.update_status();
             chassis_left_hip_motor_.update_status();
@@ -163,20 +190,29 @@ private:
             // so a lost remote still resets the chassis.
             dr16_.set_timeout_enabled(true);
             dr16_.update_status();
-            *remote_fresh_ = dr16_.fresh_for(std::chrono::milliseconds{60});
+            *dr16_fresh_ = *connected_ && remote_received_.load(std::memory_order_acquire)
+                        && dr16_.fresh_for(std::chrono::milliseconds{60});
+            *remote_fresh_ = *dr16_fresh_;
 
-            for (std::size_t i = 0; i < motor_feedback_ns_.size(); ++i)
-                *motor_feedback_ns_[i] = motor_received_ns_[i].load(std::memory_order_relaxed);
-            *imu_feedback_ns_ = imu_received_ns_.load(std::memory_order_acquire);
-            if (const auto snapshot = bmi088_.snapshot()) {
-                *imu_quaternion_ = snapshot->orientation;
-                *imu_angular_velocity_ = snapshot->gyro_body;
+            for (auto& motor : motor_feedback_)
+                motor.publish(*connected_);
+            gyro_feedback_.publish(*connected_);
+            accel_feedback_.publish(*connected_);
+            if (*connected_) {
+                if (const auto snapshot = bmi088_->snapshot()) {
+                    *imu_quaternion_ = snapshot->orientation;
+                    *imu_angular_velocity_ = snapshot->gyro_body;
+                }
+                *imu_acceleration_ = Eigen::Vector3d{
+                    acceleration_[0].load(std::memory_order_relaxed),
+                    acceleration_[1].load(std::memory_order_relaxed),
+                    acceleration_[2].load(std::memory_order_relaxed)};
             }
-            *imu_acceleration_ = Eigen::Vector3d{
-                acceleration_[0].load(std::memory_order_relaxed),
-                acceleration_[1].load(std::memory_order_relaxed),
-                acceleration_[2].load(std::memory_order_relaxed)};
             update_control_ready();
+            if (receive_only_ && !reconnecting && !*connected_) {
+                reconnecting_.store(true, std::memory_order_release);
+                reconnect_request_.release();
+            }
         }
 
         void command_update() {
@@ -210,20 +246,113 @@ private:
         }
 
     private:
+        static std::string resolve_ethercat_interface(std::string_view pattern) {
+            if (pattern.empty() || pattern == "lo" || pattern.find_first_of("/ ") != pattern.npos)
+                throw std::invalid_argument{"Invalid EtherCAT interface pattern"};
+
+            const std::string pattern_string{pattern};
+            if (pattern_string.find_first_of("*?[") == std::string::npos)
+                return pattern_string;
+
+            const std::unique_ptr<struct if_nameindex, decltype(&::if_freenameindex)> interfaces{
+                ::if_nameindex(), &::if_freenameindex};
+            if (!interfaces)
+                throw std::runtime_error{"Failed to enumerate network interfaces"};
+
+            std::vector<std::string> matches;
+            for (auto* it = interfaces.get(); it->if_index && it->if_name; ++it) {
+                if (std::string_view{it->if_name} != "lo"
+                    && ::fnmatch(pattern_string.c_str(), it->if_name, 0) == 0)
+                    matches.emplace_back(it->if_name);
+            }
+            std::ranges::sort(matches);
+            if (matches.empty()) {
+                throw std::runtime_error{std::format(
+                    "No network interface matches EtherCAT pattern '{}'", pattern_string)};
+            }
+            if (matches.size() > 1) {
+                std::string list;
+                for (std::size_t i = 0; i < matches.size(); ++i) {
+                    if (i > 0)
+                        list += ", ";
+                    list += matches[i];
+                }
+                throw std::runtime_error{std::format(
+                    "Multiple network interfaces match EtherCAT pattern '{}': {}", pattern_string,
+                    list)};
+            }
+            return matches.front();
+        }
+
+        static Eigen::Vector3d load_gyro_bias(rclcpp::Node& node) {
+            const auto bias = node.get_parameter_or<std::vector<double>>(
+                "chassis_imu_gyro_bias_rad_per_sec", {0.0, 0.0, 0.0});
+            if (bias.size() != 3 || !std::isfinite(bias[0]) || !std::isfinite(bias[1])
+                || !std::isfinite(bias[2])) {
+                throw std::invalid_argument{
+                    "chassis_imu_gyro_bias_rad_per_sec must be a 3-element finite vector"};
+            }
+            return {bias[0], bias[1], bias[2]};
+        }
+
+        void open_board() {
+            board_ = std::make_unique<librmcs::board::RmcsBoardUltra>(
+                librmcs::board::EthercatOptions{.interface = interface_}, *this);
+        }
+
+        void reconnect_loop(std::stop_token stop) {
+            for (;;) {
+                reconnect_request_.acquire();
+                if (stop.stop_requested())
+                    return;
+                board_.reset(); // Join SDK callbacks off the executor thread.
+                RCLCPP_WARN(logger_, "EtherCAT disconnected on %s", interface_.c_str());
+                unsigned failures = 0;
+                while (!stop.stop_requested()) {
+                    try {
+                        // The board clock may have restarted. Never reuse pre-loss freshness.
+                        board_clock_lifter_ = {};
+                        bmi088_.emplace(imu_config_);
+                        for (auto& motor : motor_feedback_)
+                            motor.invalidate();
+                        gyro_feedback_.invalidate();
+                        accel_feedback_.invalidate();
+                        heading_ns_.store(0, std::memory_order_release);
+                        remote_received_.store(false, std::memory_order_release);
+                        open_board();
+                        reconnects_.fetch_add(1, std::memory_order_relaxed);
+                        reconnecting_.store(false, std::memory_order_release);
+                        RCLCPP_INFO(logger_, "Reopened EtherCAT on %s", interface_.c_str());
+                        break;
+                    } catch (const std::exception& e) {
+                        if (failures++ % 50 == 0)
+                            RCLCPP_WARN(logger_, "EtherCAT reopen failed: %s", e.what());
+                        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+                    }
+                }
+            }
+        }
+
         void update_control_ready() {
             constexpr std::uint64_t kImuTimeout = 20'000'000;
             const auto heading_ns = heading_ns_.load(std::memory_order_acquire);
             const auto now = steady_ns();
             // Preserve the baseline blocker mask and reserve new bits for transport and heading.
-            int blockers = board_->connected() ? 0 : (1 << 11);
+            int blockers = *connected_ ? 0 : (1 << 11);
             if (!feedback_fresh(now, heading_ns, motor_feedback_timeout_ns_))
                 blockers |= 1 << 12;
             if (receive_only_)
                 blockers |= 1 << 13;
-            for (std::size_t i = 0; i < motor_feedback_ns_.size(); ++i)
-                if (!feedback_fresh(now, *motor_feedback_ns_[i], motor_feedback_timeout_ns_))
+            *available_ = *connected_;
+            for (std::size_t i = 0; i < motor_feedback_.size(); ++i) {
+                const auto received = *motor_feedback_[i].timestamp;
+                if (!received)
+                    *available_ = false;
+                if (!feedback_fresh(now, received, motor_feedback_timeout_ns_))
                     blockers |= 1 << i;
-            if (!feedback_fresh(now, *imu_feedback_ns_, kImuTimeout))
+            }
+            *fresh_ = *available_ && (blockers & 0x3f) == 0;
+            if (!feedback_fresh(now, *gyro_feedback_.timestamp, kImuTimeout))
                 blockers |= 1 << 6;
             const auto ready = [this](const device::DmMotor& motor) {
                 return require_dm_arming_ack_ ? motor.torque_ready() : motor.enabled();
@@ -234,6 +363,8 @@ private:
             for (std::size_t i = 0; i < enabled.size(); ++i)
                 if (!enabled[i])
                     blockers |= 1 << (7 + i);
+            *dm_ready_ = *connected_ && (blockers & 0x0f) == 0
+                      && std::ranges::all_of(enabled, std::identity{});
             *ready_blockers_ = blockers;
             *control_ready_ = blockers == 0;
         }
@@ -281,7 +412,7 @@ private:
             } else {
                 motor.store_status(data);
             }
-            motor_received_ns_[index].store(steady_ns(), std::memory_order_relaxed);
+            motor_feedback_[index].record();
         }
 
         static std::uint64_t steady_ns() {
@@ -292,8 +423,9 @@ private:
         }
 
         void uart_receive_callback(const Spec::Uart& uart, const View::Uart& data) override {
-            if (uart == Spec::kUarts.kDbus) {
+            if (uart == Spec::kUarts.kDbus && data.uart_data.size() == 18) {
                 dr16_.store_status(data.uart_data.data(), data.uart_data.size());
+                remote_received_.store(true, std::memory_order_release);
             }
         }
 
@@ -309,18 +441,56 @@ private:
             for (int i = 0; i < 3; ++i)
                 acceleration_[i].store(acceleration[i], std::memory_order_relaxed);
             const auto timestamp = board_clock_lifter_.advance_timebase(data.timestamp_quarter_us);
-            bmi088_.push_accelerometer_sample(data.x, data.y, data.z, timestamp);
+            bmi088_->push_accelerometer_sample(data.x, data.y, data.z, timestamp);
+            accel_feedback_.record();
         }
 
         void gyroscope_receive_callback(const View::ImuGyroscope& data) override {
             const auto timestamp = board_clock_lifter_.lift_timestamp(data.timestamp_quarter_us);
             if (!timestamp.has_value())
                 return;
-            if (bmi088_.try_update_with_gyroscope_sample(data.x, data.y, data.z, *timestamp))
-                imu_received_ns_.store(steady_ns(), std::memory_order_release);
+            if (bmi088_->try_update_with_gyroscope_sample(data.x, data.y, data.z, *timestamp))
+                gyro_feedback_.record();
         }
 
+        // Publish a matching sequence/timestamp pair. Never wait for a callback on the 1 kHz thread.
+        struct Feedback {
+            OutputInterface<std::uint64_t> sequence, timestamp;
+            std::mutex mutex;
+            std::uint64_t count = 0, received_ns = 0;
+
+            void bind(R4Ethercat& node, const std::string& prefix, const char* time = "steady_ns") {
+                node.register_output(prefix + "sequence", sequence, std::uint64_t{0});
+                node.register_output(prefix + time, timestamp, std::uint64_t{0});
+            }
+
+            void record() {
+                const std::scoped_lock lock{mutex};
+                ++count;
+                received_ns = steady_ns();
+            }
+
+            void invalidate() {
+                const std::scoped_lock lock{mutex};
+                received_ns = 0;
+            }
+
+            void publish(bool connected) {
+                if (!connected) {
+                    *timestamp = 0;
+                    return;
+                }
+                const std::unique_lock lock{mutex, std::try_to_lock};
+                if (lock.owns_lock()) {
+                    *sequence = count;
+                    *timestamp = received_ns;
+                }
+            }
+        };
+
         const bool receive_only_;
+        const std::string interface_;
+        rclcpp::Logger logger_;
         std::atomic<std::uint64_t> heading_ns_{0};
         device::DjiMotor chassis_left_wheel_motor_, chassis_right_wheel_motor_;
         device::DmMotor chassis_left_hip_motor_, chassis_right_hip_motor_;
@@ -331,22 +501,28 @@ private:
         bool alternate_leg_can_ = false;
         bool poll_left_leg_ = true;
         std::uint64_t motor_feedback_timeout_ns_ = 20'000'000;
-        std::array<OutputInterface<std::uint64_t>, 6> motor_feedback_ns_;
-        std::array<std::atomic<std::uint64_t>, 6> motor_received_ns_{};
-        OutputInterface<std::uint64_t> imu_feedback_ns_;
-        std::atomic<std::uint64_t> imu_received_ns_{0};
+        std::array<Feedback, 6> motor_feedback_;
+        Feedback gyro_feedback_, accel_feedback_;
+        OutputInterface<bool> available_, fresh_, dm_ready_, dr16_fresh_, connected_;
+        OutputInterface<std::uint64_t> reconnect_count_;
 
         device::LkMotor heading_;
         device::Dr16 dr16_;
+        std::atomic<bool> remote_received_{false};
         OutputInterface<bool> remote_fresh_;
 
-        device::Bmi088Ekf bmi088_;
+        const device::Bmi088Ekf::Config imu_config_;
+        std::optional<device::Bmi088Ekf> bmi088_;
         device::BoardClockLifter board_clock_lifter_;
         OutputInterface<Eigen::Quaterniond> imu_quaternion_;
         OutputInterface<Eigen::Vector3d> imu_angular_velocity_;
         OutputInterface<Eigen::Vector3d> imu_acceleration_;
         std::array<std::atomic<double>, 3> acceleration_{};
 
+        std::atomic<bool> reconnecting_{false};
+        std::atomic<std::uint64_t> reconnects_{0};
+        std::counting_semaphore<2> reconnect_request_{0};
+        std::jthread reconnect_thread_;
         // Destroy the SDK session before any callback targets.
         std::unique_ptr<librmcs::board::RmcsBoardUltra> board_;
     };

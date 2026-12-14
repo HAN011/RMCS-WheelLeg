@@ -17,7 +17,9 @@ rmcs_executor:
 
 wheel_leg:
   ros__parameters:
-    ethercat_interface_bottom_board: enp2s0
+    ethercat_interface_bottom_board: "en[op]*"
+    # Sensor frame, rad/s. Leave zero until calibrated for this installation.
+    chassis_imu_gyro_bias_rad_per_sec: [0.0, 0.0, 0.0]
     receive_only: true
     yaw_motor_zero_point: 58379
     dm_arming_timeout_ms: 100.0
@@ -178,12 +180,29 @@ value_collector:
       - /r4_classical/inference_count
       - /r4_classical/raw_effort
       - /wheel_leg/remote_fresh
+      - /wheel_leg/ethercat/connected
+      - /wheel_leg/ethercat/reconnect_count
+      - /wheel_leg/feedback_available
+      - /wheel_leg/feedback_fresh
+      - /wheel_leg/dm_control_ready
+      - /wheel_leg/dr16_fresh
+      - /wheel_leg/imu/quaternion
+      - /wheel_leg/imu/acceleration
+      - /wheel_leg/imu/sequence
       - /wheel_leg/imu/last_steady_ns
+      - /wheel_leg/imu/acceleration_sequence
+      - /wheel_leg/imu/acceleration_steady_ns
+      - /wheel_leg/left_hip_joint/feedback_sequence
       - /wheel_leg/left_hip_joint/feedback_steady_ns
+      - /wheel_leg/left_knee_joint/feedback_sequence
       - /wheel_leg/left_knee_joint/feedback_steady_ns
+      - /wheel_leg/right_hip_joint/feedback_sequence
       - /wheel_leg/right_hip_joint/feedback_steady_ns
+      - /wheel_leg/right_knee_joint/feedback_sequence
       - /wheel_leg/right_knee_joint/feedback_steady_ns
+      - /wheel_leg/left_wheel/feedback_sequence
       - /wheel_leg/left_wheel/feedback_steady_ns
+      - /wheel_leg/right_wheel/feedback_sequence
       - /wheel_leg/right_wheel/feedback_steady_ns
       - /wheel_leg/control_ready
       - /wheel_leg/control_ready_blockers
