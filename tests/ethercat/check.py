@@ -10,7 +10,10 @@ def check(mode):
     passive = mode == "passive"
     log = Path(mode + ".log").read_text()
     assert "Synthetic retry" in log and log.count("OfflineBoard opened") >= 2
-    assert "resolved 82 of 82 signals" in log
+    staggered = mode == "staggered"
+    signals = 84 if staggered else 82
+    assert f"resolved {signals} of {signals} signals" in log
+    last_right = 0
     legs = ["left_hip_joint", "left_knee_joint", "right_hip_joint", "right_knee_joint"]
     motors = legs + ["left_wheel", "right_wheel"]
     with open(mode + ".csv") as stream:
@@ -30,6 +33,15 @@ def check(mode):
         link = value("ethercat/connected")
         mask = value("control_ready_blockers")
         masks.add(mask)
+        if staggered:
+            assert not value("remote_fresh")
+            assert int(row["/r4_classical/flat/state"]) == 4  # Remote loss, calibration confirmed.
+            left, right = (value(f"ethercat/{side}_tx_ns") for side in ("left", "right"))
+            if last_link:
+                assert last_right < left < right
+            else:
+                assert right == last_right
+            last_right = right
         assert value("heading/request_sequence") == tx
         assert value("ethercat/tx_sequence") == tx
         assert value("ethercat/leg_tx_sequence") == leg_tx

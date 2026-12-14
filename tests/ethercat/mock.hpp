@@ -17,7 +17,8 @@ struct OfflineBoard {
     Callback& cb;
     const bool passive = std::getenv("R4_TEST_PASSIVE") != nullptr;
     const bool half_rate = std::getenv("R4_TEST_SYNC500") != nullptr;
-    const bool alternate = std::getenv("R4_TEST_ALTERNATE") != nullptr;
+    const bool staggered = std::getenv("R4_TEST_STAGGERED") != nullptr;
+    const bool alternate = staggered || std::getenv("R4_TEST_ALTERNATE") != nullptr;
     static inline unsigned slots = 0;
     unsigned tick = 0;
     bool tx_check = false;
@@ -94,7 +95,10 @@ struct OfflineBoard {
             if (frames != expected || polled != (!board.alternate || slots % 2 == 1))
                 std::abort();
             ++slots;
-            ++board.batches;
+            if (board.staggered && slots % 2)
+                board.tx_check = true;  // Second link check in the same control cycle.
+            else
+                ++board.batches;
         }
     };
 

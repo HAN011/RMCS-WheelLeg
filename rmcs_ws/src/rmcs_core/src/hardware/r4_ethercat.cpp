@@ -65,6 +65,7 @@ private:
             R4Ethercat& wheel_leg, rmcs_executor::Component& command, std::string_view interface)
             : receive_only_(wheel_leg.get_parameter_or<bool>("receive_only", true))
             , alternating_probe_(wheel_leg.get_parameter_or<bool>("alternating_disabled_probe", false))
+            , staggered_(wheel_leg.get_parameter_or<bool>("stagger_leg_batches", false))
             , poll_heading_(wheel_leg.get_parameter_or<bool>("poll_heading_encoder", false))
             , leg_divider_(wheel_leg.get_parameter_or<int>("leg_command_divider", 1))
             , interface_(resolve_ethercat_interface(interface))
@@ -85,9 +86,14 @@ private:
             , bmi088_(std::in_place, imu_config_) {
             using namespace device;
 
-            if (alternating_probe_) {
+            if (staggered_) {
+                if (alternating_probe_ || receive_only_ || leg_divider_ != 1)
+                    throw std::invalid_argument("Staggered control requires undivided exchange");
+                wheel_leg.register_input("/predefined/timestamp", cycle_start_);
+            }
+            if (alternating_probe_ || staggered_) {
                 if (receive_only_ || leg_divider_ != 1)
-                    throw std::invalid_argument("The alternating probe requires undivided exchange");
+                    throw std::invalid_argument("Alternating transmission requires undivided exchange");
                 wheel_leg.register_input("/predefined/update_rate", probe_rate_);
                 wheel_leg.register_output(
                     "/wheel_leg/ethercat/left_tx_ns", left_tx_ns_, std::uint64_t{0});
@@ -227,9 +233,9 @@ private:
                 motor.publish(*connected_);
             gyro_feedback_.publish(*connected_);
             filtered_feedback_.publish(*connected_);
-            if (alternating_probe_) {
-                if (*probe_rate_ != 2000.)
-                    throw std::invalid_argument("The alternating probe requires a 2 kHz executor");
+            if (alternating_probe_ || staggered_) {
+                if (*probe_rate_ != (staggered_ ? 1000. : 2000.))
+                    throw std::invalid_argument("Unexpected executor rate for alternating transmission");
                 *left_tx_ns_ = left_sent_;
                 *right_tx_ns_ = right_sent_;
             }
@@ -268,6 +274,11 @@ private:
                 return;
             }
 
+            if (staggered_) {
+                send_staggered();
+                return;
+            }
+
             // Keep the wheel frame at executor rate. Never defer a new disable request.
             unsigned enabled_mask = 0;
             for (const auto& leg : leg_channels_)
@@ -276,15 +287,7 @@ private:
             const bool send_legs = !skip_legs_ || (last_enabled_mask_ & ~enabled_mask) != 0;
             {
                 auto builder = board_->start_transmit();
-                builder.can_transmit(
-                    Spec::kCans.kCan0,
-                    {.can_id = 0x200,
-                     .can_data =
-                         CanPacket8{
-                             chassis_left_wheel_motor_.generate_command(),
-                             chassis_right_wheel_motor_.generate_command(),
-                             CanPacket8::PaddingQuarter{}, CanPacket8::PaddingQuarter{}}
-                             .as_bytes()});
+                send_wheels(builder);
                 if (send_legs) {
                     for (const auto& leg : leg_channels_)
                         builder.can_transmit(
@@ -302,6 +305,49 @@ private:
         }
 
     private:
+        void send_wheels(auto& builder) {
+            using namespace device;
+            builder.can_transmit(
+                Spec::kCans.kCan0,
+                {.can_id = 0x200,
+                 .can_data =
+                     CanPacket8{
+                         chassis_left_wheel_motor_.generate_command(),
+                         chassis_right_wheel_motor_.generate_command(),
+                         CanPacket8::PaddingQuarter{}, CanPacket8::PaddingQuarter{}}
+                         .as_bytes()});
+        }
+
+        // Both halves use one control sample and the same SDK owner. Schedule the
+        // second submission against the executor clock to avoid accumulating drift.
+        void send_staggered() {
+            using namespace std::chrono_literals;
+            const auto start = *cycle_start_;
+            {
+                auto builder = board_->start_transmit();
+                send_wheels(builder);
+                for (const auto& leg : leg_channels_)
+                    if (leg.feedback_index < 2)
+                        builder.can_transmit(leg.bus, {.can_id = leg.motor.send_id(),
+                            .can_data = leg.motor.generate_command().as_bytes()});
+            }
+            left_sent_ = steady_ns();
+            ++tx_count_;
+            std::this_thread::sleep_until(start + 500us);
+            if (!board_->connected())
+                return;
+            {
+                auto builder = board_->start_transmit();
+                for (const auto& leg : leg_channels_)
+                    if (leg.feedback_index >= 2)
+                        builder.can_transmit(leg.bus, {.can_id = leg.motor.send_id(),
+                            .can_data = leg.motor.generate_command().as_bytes()});
+                request_heading(builder);
+            }
+            right_sent_ = steady_ns();
+            ++leg_tx_count_;
+        }
+
         // Status read only. Never use a drive command to obtain an encoder sample.
         void request_heading(auto& builder) {
             if (!poll_heading_)
@@ -586,6 +632,8 @@ private:
 
         const bool receive_only_;
         const bool alternating_probe_;
+        const bool staggered_;
+        InputInterface<std::chrono::steady_clock::time_point> cycle_start_;
         const bool poll_heading_;
         InputInterface<double> probe_rate_;
         OutputInterface<std::uint64_t> left_tx_ns_, right_tx_ns_;
