@@ -64,6 +64,7 @@ private:
         ChassisBoard(
             R4Ethercat& wheel_leg, rmcs_executor::Component& command, std::string_view interface)
             : receive_only_(wheel_leg.get_parameter_or<bool>("receive_only", true))
+            , alternating_probe_(wheel_leg.get_parameter_or<bool>("alternating_disabled_probe", false))
             , leg_divider_(wheel_leg.get_parameter_or<int>("leg_command_divider", 1))
             , interface_(resolve_ethercat_interface(interface))
             , logger_(wheel_leg.get_logger())
@@ -83,6 +84,15 @@ private:
             , bmi088_(std::in_place, imu_config_) {
             using namespace device;
 
+            if (alternating_probe_) {
+                if (receive_only_ || leg_divider_ != 1)
+                    throw std::invalid_argument("The alternating probe requires undivided exchange");
+                wheel_leg.register_input("/predefined/update_rate", probe_rate_);
+                wheel_leg.register_output(
+                    "/wheel_leg/ethercat/left_tx_ns", left_tx_ns_, std::uint64_t{0});
+                wheel_leg.register_output(
+                    "/wheel_leg/ethercat/right_tx_ns", right_tx_ns_, std::uint64_t{0});
+            }
             if (leg_divider_ != 1 && leg_divider_ != 2)
                 throw std::invalid_argument("leg_command_divider must be 1 or 2");
 
@@ -205,6 +215,12 @@ private:
                 motor.publish(*connected_);
             gyro_feedback_.publish(*connected_);
             filtered_feedback_.publish(*connected_);
+            if (alternating_probe_) {
+                if (*probe_rate_ != 2000.)
+                    throw std::invalid_argument("The alternating probe requires a 2 kHz executor");
+                *left_tx_ns_ = left_sent_;
+                *right_tx_ns_ = right_sent_;
+            }
             *tx_sequence_ = tx_count_;
             *leg_tx_sequence_ = leg_tx_count_;
             if (!*connected_)
@@ -234,6 +250,11 @@ private:
                 || !board_->connected())
                 return;
             using namespace device;
+
+            if (alternating_probe_) {
+                send_disabled_probe();
+                return;
+            }
 
             // Keep the wheel frame at executor rate. Never defer a new disable request.
             unsigned enabled_mask = 0;
@@ -268,6 +289,29 @@ private:
         }
 
     private:
+        // Dedicated transport test: never read effort commands or arm a motor.
+        void send_disabled_probe() {
+            const bool left = (leg_tx_count_ % 2) == 0;
+            {
+                auto builder = board_->start_transmit();
+                if (left)
+                    builder.can_transmit(
+                        Spec::kCans.kCan0,
+                        {.can_id = 0x200, .can_data = device::CanPacket8{std::uint64_t{0}}.as_bytes()});
+                for (const auto& leg : leg_channels_) {
+                    if ((leg.feedback_index < 2) == left)
+                        builder.can_transmit(
+                            leg.bus, {.can_id = leg.motor.send_id(),
+                                      .can_data = leg.motor.generate_disable_command().as_bytes()});
+                }
+            }
+            // Host submission time, not a board or CAN timestamp.
+            (left ? left_sent_ : right_sent_) = steady_ns();
+            ++leg_tx_count_;
+            if (left)
+                ++tx_count_;
+        }
+
         static std::string resolve_ethercat_interface(std::string_view pattern) {
             if (pattern.empty() || pattern == "lo" || pattern.find_first_of("/ ") != pattern.npos)
                 throw std::invalid_argument{"Invalid EtherCAT interface pattern"};
@@ -364,7 +408,7 @@ private:
             int blockers = *connected_ ? 0 : (1 << 11);
             if (!feedback_fresh(now, heading_ns, motor_feedback_timeout_ns_))
                 blockers |= 1 << 12;
-            if (receive_only_)
+            if (receive_only_ || alternating_probe_)
                 blockers |= 1 << 13;
             *available_ = *connected_;
             for (std::size_t i = 0; i < motor_feedback_.size(); ++i) {
@@ -511,6 +555,10 @@ private:
         };
 
         const bool receive_only_;
+        const bool alternating_probe_;
+        InputInterface<double> probe_rate_;
+        OutputInterface<std::uint64_t> left_tx_ns_, right_tx_ns_;
+        std::uint64_t left_sent_ = 0, right_sent_ = 0;
         const int leg_divider_;
         bool skip_legs_ = false;
         unsigned last_enabled_mask_ = 0;

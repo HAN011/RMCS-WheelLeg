@@ -10,8 +10,9 @@ python3 "$here/prepare.py"
 export AMENT_PREFIX_PATH="$PWD/mock:$AMENT_PREFIX_PATH" LD_LIBRARY_PATH="$PWD/mock/lib:$LD_LIBRARY_PATH"
 test "$(ros2 pkg prefix rmcs_core)" = "$PWD/mock"
 executor="$(ros2 pkg prefix rmcs_executor)/lib/rmcs_executor/rmcs_executor"
-for mode in exchange sync500 passive; do
-    unset R4_TEST_PASSIVE R4_TEST_SYNC500
+for mode in alternate exchange sync500 passive; do
+    unset R4_TEST_PASSIVE R4_TEST_SYNC500 R4_TEST_ALTERNATE
+    if [[ $mode == alternate ]]; then export R4_TEST_ALTERNATE=1; fi
     if [[ $mode == sync500 ]]; then export R4_TEST_SYNC500=1; fi
     if [[ $mode == passive ]]; then export R4_TEST_PASSIVE=1; fi
     timeout -s INT -k 3 4 "$executor" --ros-args --params-file "$PWD/$mode.yaml" >"$mode.log" 2>&1 || test $? = 124
@@ -20,3 +21,5 @@ python3 "$here/check.py" exchange sync500 passive | tee result.log
 gzip -c exchange.csv > exchange.csv.gz
 gzip -c sync500.csv > sync500.csv.gz
 gzip -c passive.csv > passive.csv.gz
+python3 "$here/check_alternate.py" | tee -a result.log
+gzip -c alternate.csv > alternate.csv.gz

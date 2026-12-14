@@ -17,6 +17,8 @@ struct OfflineBoard {
     Callback& cb;
     const bool passive = std::getenv("R4_TEST_PASSIVE") != nullptr;
     const bool half_rate = std::getenv("R4_TEST_SYNC500") != nullptr;
+    const bool alternate = std::getenv("R4_TEST_ALTERNATE") != nullptr;
+    static inline unsigned slots = 0;
     unsigned tick = 0;
     bool tx_check = false;
     unsigned batches = 0;
@@ -38,7 +40,13 @@ struct OfflineBoard {
             const auto& can = Spec::kCans;
             if (data.can_data.size() != 8 || data.is_extended_can_id || data.is_remote_transmission)
                 std::abort();
-            const unsigned n = frames++;
+            unsigned n = frames++;
+            if (board.alternate) {
+                if (slots % 2)
+                    n = 2 * (n + 1);
+                else if (n > 0)
+                    n = 2 * n - 1;
+            }
             if (n == 0) {
                 if (bus != can.kCan0 || data.can_id != 0x200)
                     std::abort();
@@ -68,8 +76,11 @@ struct OfflineBoard {
         }
 
         ~Builder() {
-            if (frames != (board.half_rate && board.tick % 2 == 0 ? 1U : 5U))
+            const unsigned expected = board.alternate ? (slots % 2 == 0 ? 3U : 2U)
+                                      : board.half_rate && board.tick % 2 == 0 ? 1U : 5U;
+            if (frames != expected)
                 std::abort();
+            ++slots;
             ++board.batches;
         }
     };

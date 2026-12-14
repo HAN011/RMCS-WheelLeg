@@ -69,3 +69,10 @@ for mode in ["exchange", "sync500", "passive"]:
     for joint in ["left_hip_joint", "left_knee_joint", "right_hip_joint", "right_knee_joint"]:
         test += f"\n      - /wheel_leg/{joint}/angle"
     (out / (mode + ".yaml")).write_text(test + "\n")
+
+probe = (share / "config/r4-ethercat-alternating-probe.yaml").read_text()
+assert "alternating_disabled_probe: true" in probe and "update_rate: 2000.0" in probe
+probe = probe.replace("en[op]*", "offline_only").replace(
+    "/tmp/r4-alternating-<timestamp>.csv", str(out / "alternate.csv"))
+assert "offline_only" in probe and str(out / "alternate.csv") in probe
+(out / "alternate.yaml").write_text(probe)

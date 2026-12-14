@@ -1,0 +1,75 @@
+# Disabled-only 2 kHz I/O probe. No controller is loaded.
+rmcs_executor:
+  ros__parameters:
+    update_rate: 2000.0
+    components:
+      - rmcs_core::hardware::R4Ethercat -> wheel_leg
+      - rmcs_core::debug::ValueCollector -> value_collector
+
+wheel_leg:
+  ros__parameters:
+    ethercat_interface_bottom_board: "en[op]*"
+    alternating_disabled_probe: true
+    receive_only: false
+    require_dm_arming_ack: true
+    yaw_motor_zero_point: 58379
+    motor_feedback_timeout_ms: 20.0
+    chassis_imu_gyro_bias_rad_per_sec: [0.0, 0.0, 0.0]
+
+value_collector:
+  ros__parameters:
+    csv_path: /tmp/r4-alternating-<timestamp>.csv
+    write_interval: 1
+    flush_interval: 2000
+    signals:
+      - /predefined/update_count
+      - /wheel_leg/ethercat/connected
+      - /wheel_leg/ethercat/reconnect_count
+      - /wheel_leg/ethercat/tx_sequence
+      - /wheel_leg/ethercat/leg_tx_sequence
+      - /wheel_leg/ethercat/left_tx_ns
+      - /wheel_leg/ethercat/right_tx_ns
+      - /wheel_leg/feedback_fresh
+      - /wheel_leg/feedback_available
+      - /wheel_leg/control_ready
+      - /wheel_leg/control_ready_blockers
+      - /wheel_leg/dr16_fresh
+      - /wheel_leg/imu/sequence
+      - /wheel_leg/imu/last_steady_ns
+      - /wheel_leg/imu/filtered_sequence
+      - /wheel_leg/imu/filtered_steady_ns
+      - /wheel_leg/imu/acceleration_sequence
+      - /wheel_leg/imu/acceleration_steady_ns
+      - /wheel_leg/imu/angular_velocity
+      - /wheel_leg/imu/acceleration
+      - /wheel_leg/imu/quaternion
+      - /wheel_leg/left_hip_joint/feedback_sequence
+      - /wheel_leg/left_hip_joint/feedback_steady_ns
+      - /wheel_leg/left_hip_joint/angle
+      - /wheel_leg/left_hip_joint/velocity
+      - /wheel_leg/left_hip_joint/torque
+      - /wheel_leg/left_knee_joint/feedback_sequence
+      - /wheel_leg/left_knee_joint/feedback_steady_ns
+      - /wheel_leg/left_knee_joint/angle
+      - /wheel_leg/left_knee_joint/velocity
+      - /wheel_leg/left_knee_joint/torque
+      - /wheel_leg/right_hip_joint/feedback_sequence
+      - /wheel_leg/right_hip_joint/feedback_steady_ns
+      - /wheel_leg/right_hip_joint/angle
+      - /wheel_leg/right_hip_joint/velocity
+      - /wheel_leg/right_hip_joint/torque
+      - /wheel_leg/right_knee_joint/feedback_sequence
+      - /wheel_leg/right_knee_joint/feedback_steady_ns
+      - /wheel_leg/right_knee_joint/angle
+      - /wheel_leg/right_knee_joint/velocity
+      - /wheel_leg/right_knee_joint/torque
+      - /wheel_leg/left_wheel/feedback_sequence
+      - /wheel_leg/left_wheel/feedback_steady_ns
+      - /wheel_leg/left_wheel/angle
+      - /wheel_leg/left_wheel/velocity
+      - /wheel_leg/left_wheel/torque
+      - /wheel_leg/right_wheel/feedback_sequence
+      - /wheel_leg/right_wheel/feedback_steady_ns
+      - /wheel_leg/right_wheel/angle
+      - /wheel_leg/right_wheel/velocity
+      - /wheel_leg/right_wheel/torque
