@@ -17,6 +17,7 @@
 #include <rmcs_utility/rclcpp/node_mixin.hpp>
 
 #include "wheel_leg/joint_control.hpp"
+#include "wheel_leg/r4_u10000.hpp"
 #include "wheel_leg/jump.hpp"
 #include "wheel_leg/recovery.hpp"
 #include "wheel_leg/recovery_yaw.hpp"
@@ -37,7 +38,11 @@ public:
         moving_jump_vx_max_ =
             node::param_or("moving_jump_vx_max", wheel_leg::jump_policy::kMovingVxMax);
         jump_vx_rate_ = node::param_or("jump_vx_rate", 2.);
-        jump_requests_enabled_ = node::param_or("jump_requests_enabled", true);
+        r4_flat_ = node::param_or("r4_u10000_flat", false);
+        gated_output_ = node::param_or("gated_output", false);
+        if (gated_output_ && !r4_flat_)
+            throw std::invalid_argument("Gated output requires the flat u10000 policy");
+        jump_requests_enabled_ = !r4_flat_ && node::param_or("jump_requests_enabled", true);
         if (!std::isfinite(jump_vx_rate_) || jump_vx_rate_ <= 0.)
             throw std::invalid_argument("Jump velocity rate must be finite and positive");
         if (!std::isfinite(moving_jump_vx_max_) || moving_jump_vx_max_ < 0.
@@ -50,12 +55,19 @@ public:
         register_input("/wheel_leg/imu/acceleration", acceleration_);
         register_input("/gimbal/yaw/angle", recovery_yaw_);
         register_input("/wheel_leg/control_ready", control_ready_);
-        register_input("/chassis/control_enable", control_enable_);
+        register_input(gated_output_ ? "/r4_classical/flat/rl_requested" : "/chassis/control_enable",
+                       control_enable_);
         register_input("/chassis/control_velocity", control_velocity_);
+        if (node::param_or("default_gimbal_follow", false)) {
+            if (!gated_output_)
+                throw std::invalid_argument("Default gimbal follow requires gated flat RL");
+            register_input("/r4_classical/remote/rl_yaw_rate_radps", rl_yaw_rate_);
+        }
         register_input("/chassis/control_height", control_height_);
         register_input("/chassis/control_mode", control_mode_);
         register_input("/chassis/reset_count", reset_count_);
-        register_input("/chassis/jump/request_count", jump_request_count_);
+        if (!gated_output_)
+            register_input("/chassis/jump/request_count", jump_request_count_);
         register_input("/predefined/update_count", update_count_);
         register_input("/predefined/update_rate", update_rate_);
         register_input("/predefined/timestamp", timestamp_);
@@ -68,7 +80,8 @@ public:
             const auto name = std::string{wheel_leg::kJointNames[i]};
             register_input("/wheel_leg/rl/raw/" + name + "/raw", raw_action_[i]);
             register_output(
-                "/wheel_leg/" + name + "/control_torque", torque_[i],
+                (gated_output_ ? "/wheel_leg/rl/effort/" + name : "/wheel_leg/" + name + "/control_torque"),
+                torque_[i],
                 std::numeric_limits<double>::quiet_NaN());
         }
 
@@ -108,8 +121,10 @@ public:
             reset();
             fault_ = false;
         }
-        const bool jump_requested = *jump_request_count_ != last_jump_request_count_;
-        last_jump_request_count_ = *jump_request_count_;
+        const bool jump_requested =
+            !gated_output_ && *jump_request_count_ != last_jump_request_count_;
+        if (!gated_output_)
+            last_jump_request_count_ = *jump_request_count_;
         if (!*control_enable_ || fault_) {
             if (*state_ != static_cast<int>(State::kIdle))
                 reset();
@@ -125,13 +140,13 @@ public:
             return;
         if (!update_action())
             return;
-        if (*state_ == static_cast<int>(State::kRunning) && recovery_started_
+        if (*state_ == static_cast<int>(State::kRunning) && (r4_flat_ || recovery_started_)
             && -gravity_->z() < std::cos(std::numbers::pi / 4.)) {
             *recovery_fault_ = 5;
-            fail("self-righting lost upright after RL takeover");
+            fail("chassis lost upright after RL takeover");
             return;
         }
-        if (!last_pd_tick_ || *update_count_ - *last_pd_tick_ >= kPdDivisor) {
+        if (r4_flat_ || !last_pd_tick_ || *update_count_ - *last_pd_tick_ >= kPdDivisor) {
             if (*state_ == static_cast<int>(State::kRecovering))
                 update_recovery();
             else if (have_target_)
@@ -167,7 +182,8 @@ private:
         have_target_ = false;
         accepted_target_ = pending_history_ = wheel_leg::JointVector{};
         accepted_sequence_ = *action_sequence_;
-        last_jump_request_count_ = *jump_request_count_;
+        if (!gated_output_)
+            last_jump_request_count_ = *jump_request_count_;
         ticks_since_action_ = drive_loss_ticks_ = 0;
         last_pd_tick_.reset();
         last_command_tick_.reset();
@@ -207,6 +223,14 @@ private:
                 *recovery_yaw_active_ = false;
                 return false;
             }
+            if (r4_flat_) {
+                if (gravity_->z() > -std::cos(std::numbers::pi / 15.) || gyro_->norm() >= .8)
+                    return false;
+                *policy_enable_ = true;
+                accepted_sequence_ = *action_sequence_;
+                *state_ = static_cast<int>(State::kRunning);
+                return true;
+            }
             *recovery_yaw_active_ = true;
             if (!wheel_leg::recovery_yaw_aligned(*recovery_yaw_)) {
                 if (!last_yaw_warning_ || *update_count_ - *last_yaw_warning_ >= *update_rate_) {
@@ -228,6 +252,10 @@ private:
             fail("wheel-leg state estimate invalid");
             return false;
         } else if (!*control_ready_) {
+            if (r4_flat_) {
+                fail("drive or IMU readiness lost");
+                return false;
+            }
             reset_jump();
             write_torque(wheel_leg::JointVector{});
             *action_applied_ = false;
@@ -297,11 +325,18 @@ private:
                 : std::clamp(
                       control_velocity_->vector.x(), -wheel_leg::jump_policy::kForwardLimit,
                       wheel_leg::jump_policy::kForwardLimit);
+        const double yaw_rate = rl_yaw_rate_.ready() ? *rl_yaw_rate_ : control_velocity_->vector.z();
+        if (!std::isfinite(yaw_rate)) {
+            fail("invalid policy yaw-rate command");
+            return;
+        }
         *policy_command_ = Eigen::Vector3d{
             vx, 0.,
-            std::clamp(
-                control_velocity_->vector.z(), -wheel_leg::jump_policy::kYawLimit,
-                wheel_leg::jump_policy::kYawLimit)};
+            r4_flat_ && rmcs_msgs::is_spining(*control_mode_)
+                ? 0.
+                : std::clamp(
+                      yaw_rate, -wheel_leg::jump_policy::kYawLimit,
+                      wheel_leg::jump_policy::kYawLimit)};
         const double step = wheel_leg::jump_policy::kHeightRate / *policy_rate_;
         *policy_height_ += std::clamp(
             std::clamp(
@@ -326,6 +361,9 @@ private:
                 fail("non-finite policy action or history");
                 return false;
             }
+            if (r4_flat_)
+                for (std::size_t i = 0; i < pending_history_.size(); ++i)
+                    pending_history_[i] = wheel_leg::r4_u10000::clip_action(pending_history_[i], i);
             accepted_sequence_ = *action_sequence_;
             have_target_ = true;
             ticks_since_action_ = 0;
@@ -399,12 +437,16 @@ private:
     void update_torque() {
         const auto& q = *position_;
         auto target = accepted_target_;
-        const auto legs = wheel_leg::paired_targets(
-            {target[0], target[1], target[2], target[3]}, {q[0], q[1], q[2], q[3]},
-            wheel_leg::jump_target_bounds(jump_.active()));
+        const wheel_leg::LegVector desired{target[0], target[1], target[2], target[3]};
+        const wheel_leg::LegVector measured{q[0], q[1], q[2], q[3]};
+        const auto legs = r4_flat_
+                              ? wheel_leg::r4_u10000::paired_targets(desired, measured)
+                              : wheel_leg::paired_targets(
+                                    desired, measured, wheel_leg::jump_target_bounds(jump_.active()));
         std::copy(legs.begin(), legs.end(), target.begin());
         auto torque = wheel_leg::pd_torque(
-            target, q, *velocity_, wheel_leg::jump_policy::kLegKp, wheel_leg::jump_policy::kLegKd);
+            target, q, *velocity_, r4_flat_ ? 160. : wheel_leg::jump_policy::kLegKp,
+            r4_flat_ ? 2.5 : wheel_leg::jump_policy::kLegKd, r4_flat_ ? .6 : .5);
         const auto extra = wheel_leg::tuck_torque(
             {q[0], q[1], q[2], q[3]}, legs, {torque[0], torque[1], torque[2], torque[3]},
             jump_.phase(now()) == wheel_leg::JumpCommand::Phase::kFlight);
@@ -427,6 +469,7 @@ private:
     InputInterface<bool> control_ready_;
     InputInterface<bool> control_enable_;
     InputInterface<rmcs_description::BaseLink::DirectionVector> control_velocity_;
+    InputInterface<double> rl_yaw_rate_;
     InputInterface<double> control_height_;
     InputInterface<rmcs_msgs::ChassisMode> control_mode_;
     InputInterface<std::size_t> reset_count_, jump_request_count_, update_count_;
@@ -450,6 +493,7 @@ private:
     OutputInterface<int> recovery_reversals_;
     OutputInterface<double> recovery_direction_;
 
+    bool r4_flat_ = false, gated_output_ = false;
     bool fault_ = false, have_target_ = false, jump_requests_enabled_ = true;
     wheel_leg::JointVector accepted_target_{}, pending_history_{};
     std::size_t last_reset_count_ = 0, last_jump_request_count_ = 0, accepted_sequence_ = 0;

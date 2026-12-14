@@ -10,6 +10,7 @@ from launch.actions import LogInfo
 from launch.substitutions import LaunchConfiguration
 
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterFile
 from launch_ros.substitutions import FindPackageShare
 
 
@@ -38,10 +39,16 @@ class MyLaunchDescriptionEntity(LaunchDescriptionEntity):
                 package="rmcs_executor",
                 executable="rmcs_executor",
                 parameters=[
-                    os.path.join(
-                        FindPackageShare("rmcs_bringup").perform(context),
-                        "config",
-                        robot_name + ".yaml",
+                    ParameterFile(
+                        os.path.join(
+                            FindPackageShare("rmcs_bringup").perform(context),
+                            "config",
+                            robot_name + ".yaml",
+                        ),
+                        allow_substs=robot_name in (
+                            "r4-r10-u10000-handoff",
+                            "r4-r10-u10000-handoff-ethercat",
+                        ),
                     ),
                 ],
                 respawn=True,

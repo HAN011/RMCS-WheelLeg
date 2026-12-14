@@ -29,8 +29,6 @@ constexpr double dt = .001;
 constexpr double tau = 2. * std::numbers::pi;
 constexpr double degree = std::numbers::pi / 180.;
 constexpr double min_length_reference = .15, max_length_reference = .30;
-constexpr double preparation_length_target = .18;
-static_assert(preparation_length_target >= min_length_reference);
 constexpr double preparation_length_rate = .040;
 constexpr double preparation_swing_rate = .40;
 constexpr double preparation_torque_limit = 35.;
@@ -40,6 +38,10 @@ constexpr std::array wheel_forward_signs{1., -1.};
 constexpr int dm_enable_blockers = 0x780;
 
 constexpr double spin_stop_rate = .15;
+// u10000 trained against root height above the ground under the two wheels.
+constexpr double rl_min_support_height = .17, rl_max_support_height = .40;
+constexpr double rl_capture_max_forward_speed = .40;
+constexpr int rl_capture_hold_ticks = 150;
 
 struct LengthFeedback {
     void reset(double length) {
@@ -76,6 +78,7 @@ struct Feedback {
     std::array<Side, 2> sides{};
     double pitch{}, roll_measured{}, roll_corrected{};
     double yaw{}, yaw_ref{}, yaw_rate{}, actual{}, rolling_projection{};
+    std::array<double, 2> support_height{};
     bool finite{}, vmc_valid{};
 };
 
@@ -90,6 +93,8 @@ public:
         : Node{get_component_name(), node::options()}
         , calibrated_{get_parameter_or<bool>("calibration_confirmed", false)}
         , vmc_preparation_{get_parameter_or<bool>("vmc_preparation", false)}
+        , rl_handoff_{get_parameter_or<bool>("rl_handoff", false)}
+        , preparation_length_target_{get_parameter_or<double>("preparation_length_target_m", .18)}
         , offsets_{calibration_array<4>("leg_encoder_offset_correction_rad", 0., -.5, .5)}
         , springs_{calibration_array<2>("spring_full_extension_m", .232, .20, .25),
                    calibration_array<2>("spring_force_scale", 1., .5, 1.5)}
@@ -108,6 +113,7 @@ public:
             throw std::invalid_argument("Invalid R4 supported mass or wheel radius");
 
         register_input("/predefined/update_rate", rate_);
+        register_input("/predefined/update_count", update_count_);
         register_input("/wheel_leg/state/position", position_);
         register_input("/wheel_leg/state/velocity", velocity_);
         register_input("/wheel_leg/state/gravity", gravity_);
@@ -136,6 +142,20 @@ public:
         register_output("/r4_classical/flat/state", state_output_, static_cast<int>(state_));
         register_output("/r4_classical/flat/engage", engage_, 0.);
         register_output("/r4_classical/flat/vmc_valid", vmc_valid_, false);
+        register_output("/r4_classical/flat/rl_requested", rl_requested_output_, false);
+        register_output("/r4_classical/flat/rl_switch_up_tick", rl_switch_up_tick_,
+                        std::numeric_limits<std::size_t>::max());
+        register_output("/r4_classical/flat/rl_capture_prior_ticks", rl_capture_prior_ticks_, 0);
+        register_output("/r4_classical/flat/rl_capture_settled", rl_capture_settled_, false);
+        register_output("/r4_classical/flat/rl_capture_flat_mode", rl_capture_flat_mode_, false);
+        register_output("/r4_classical/flat/rl_capture_movement_key", rl_capture_movement_key_, false);
+        register_output("/r4_classical/flat/rl_capture_switches", rl_capture_switches_,
+                        std::array<double, 2>{});
+        register_output("/r4_classical/flat/rl_capture_stick_peak", rl_capture_stick_peak_,
+                        std::array<double, 2>{});
+        register_output("/r4_classical/flat/rl_height_fault", rl_height_fault_output_, false);
+        register_output("/r4_classical/flat/rl_support_height", rl_support_height_,
+                        std::vector<double>(2, std::numeric_limits<double>::quiet_NaN()));
         register_output("/r4_classical/flat/preparation_effort", preparation_effort_, wheel_leg::LegVector{});
         register_output("/r4_classical/flat/preparation_ready", preparation_ready_output_, false);
         register_output("/r4_classical/flat/swing", swing_output_, std::vector<double>(2));
@@ -147,6 +167,10 @@ public:
     }
 
     void before_updating() override {
+        if (!std::isfinite(preparation_length_target_)
+            || preparation_length_target_ < min_length_reference
+            || preparation_length_target_ > max_length_reference)
+            throw std::invalid_argument("R4 VMC preparation length is outside the reference limits");
         if (*rate_ != 1000.)
             throw std::invalid_argument("R4 flat chassis requires a 1000 Hz executor");
     }
@@ -155,6 +179,7 @@ public:
         auto feedback = measure_feedback();
         const bool reset = std::exchange(last_reset_, *reset_count_) != *reset_count_;
         update_state(feedback, reset);
+        update_rl_handoff(feedback);
         *valid_ = state_ == R4ClassicalDriveState::active;
         *state_output_ = static_cast<int>(state_);
         *vmc_valid_ = feedback.vmc_valid;
@@ -241,12 +266,26 @@ private:
         const auto legs = wheel_leg::continuous_legs(
             {q_joint[0] + offsets_[0], q_joint[1] + offsets_[1],
              q_joint[2] + offsets_[2], q_joint[3] + offsets_[3]}, wheel_leg::kWindingBounds);
+        const Eigen::Vector3d down = rl_handoff_
+            ? Eigen::Vector3d{Eigen::AngleAxisd{roll_zero_rad_, Eigen::Vector3d::UnitX()} * g.normalized()}
+            : Eigen::Vector3d::Zero();
         for (std::size_t side = 0; side < f.sides.size(); ++side) {
             const auto i = 2 * side;
             auto& sample = f.sides[side];
             auto& leg = sample.leg;
-            if (!r4_vmc::measure(side, {legs[i], legs[i + 1]}, springs_, leg, &wheel_map_))
+            const std::array joint{legs[i], legs[i + 1]};
+            if (!r4_vmc::measure(side, joint, springs_, leg, &wheel_map_))
                 return f;
+            if (rl_handoff_) {
+                std::array<double, 3> center{};
+                if (!wheel_map_.body_center(side, joint, center))
+                    return f;
+                // Wheel axes are parallel to body Y. Project the wheel radius onto world Z.
+                const double vertical_radius =
+                    wheel_radius_ * std::sqrt(std::max(0., 1. - down.y() * down.y()));
+                f.support_height[side] = down.dot(Eigen::Map<const Eigen::Vector3d>{center.data()})
+                    + vertical_radius;
+            }
 
             const auto wheel = leg.pose.wheel;
             const auto endpoint_rate = dq[i] * leg.wheel_jac[0] + dq[i + 1] * leg.wheel_jac[1];
@@ -275,6 +314,8 @@ private:
         using rmcs_msgs::Switch;
         const auto left = *left_, right = *right_;
         const bool middle = left == Switch::MIDDLE && right == Switch::MIDDLE;
+        const bool run_position = middle || (rl_handoff_ && state_ == active
+            && left == Switch::MIDDLE && right == Switch::UP);
         const bool down = left == Switch::DOWN && right == Switch::DOWN;
         const bool switch_transition = (left == Switch::DOWN && right == Switch::MIDDLE)
                                     || (right == Switch::DOWN && left == Switch::MIDDLE);
@@ -330,7 +371,7 @@ private:
             }
         } else if (state_ == standby && switch_transition) {
             return;
-        } else if (reset || !middle || !*enabled_ || *stop_ || !(flat || spinning) || !upright || !f.vmc_valid
+        } else if (reset || !run_position || !*enabled_ || *stop_ || !(flat || spinning) || !upright || !f.vmc_valid
                    || (*blockers_ & ~dm_enable_blockers) != 0
                    || !left_stick_->allFinite() || !right_stick_->allFinite()
                    || !std::isfinite(*forward_) || !std::isfinite(*lift_)) {
@@ -360,6 +401,61 @@ private:
         }
     }
 
+    void update_rl_handoff(const Feedback& f) {
+        if (!rl_handoff_)
+            return;
+        using rmcs_msgs::Switch;
+        const bool dual_middle = *left_ == Switch::MIDDLE && *right_ == Switch::MIDDLE;
+        const bool was_dual_middle = std::exchange(last_dual_middle_, dual_middle);
+        const bool left_middle_right_up = *left_ == Switch::MIDDLE && *right_ == Switch::UP;
+        const bool fresh_right_up = *remote_fresh_ && left_middle_right_up;
+        const bool entered_right_up =
+            !std::exchange(last_left_middle_right_up_, fresh_right_up) && fresh_right_up;
+        if (entered_right_up)
+            *rl_switch_up_tick_ = *update_count_;
+        const bool request_edge = was_dual_middle && left_middle_right_up;
+        const bool height_ok = f.vmc_valid && std::ranges::all_of(
+            f.support_height, [](double height) {
+                return std::isfinite(height) && height >= rl_min_support_height
+                    && height <= rl_max_support_height;
+            });
+        for (std::size_t side = 0; side < f.support_height.size(); ++side)
+            (*rl_support_height_)[side] =
+                f.vmc_valid ? f.support_height[side] : std::numeric_limits<double>::quiet_NaN();
+        using enum R4ClassicalDriveState;
+        if (state_ == standby) {
+            rl_requested_ = false;
+            *rl_height_fault_output_ = false;
+        }
+        const bool in_flat_mode = *mode_ == rmcs_msgs::ChassisMode::AUTO
+            || *mode_ == rmcs_msgs::ChassisMode::STEP_DOWN;
+        const bool active_flat = state_ == active && in_flat_mode;
+        const std::array stick_peak{left_stick_->cwiseAbs().maxCoeff(),
+                                    right_stick_->cwiseAbs().maxCoeff()};
+        const bool movement_key = keyboard_->w || keyboard_->s || keyboard_->a || keyboard_->d;
+        const bool settled = active_flat && height_ok && stick_peak[0] <= .05
+            && stick_peak[1] <= .05 && !movement_key
+            && std::abs(f.pitch) <= 10. * degree && std::abs(f.roll_corrected) <= 10. * degree
+            && std::abs(f.actual) <= rl_capture_max_forward_speed && omega_->norm() <= .5;
+        *rl_capture_prior_ticks_ = rl_settled_ticks_;
+        *rl_capture_settled_ = settled;
+        *rl_capture_flat_mode_ = in_flat_mode;
+        *rl_capture_movement_key_ = movement_key;
+        *rl_capture_switches_ = {static_cast<double>(*left_), static_cast<double>(*right_)};
+        *rl_capture_stick_peak_ = stick_peak;
+        if (request_edge && settled && rl_settled_ticks_ == rl_capture_hold_ticks)
+            rl_requested_ = true;
+        rl_settled_ticks_ = dual_middle && settled
+            ? std::min(rl_settled_ticks_ + 1, rl_capture_hold_ticks) : 0;
+
+        if (rl_requested_ && (!active_flat || !height_ok)) {
+            *rl_height_fault_output_ = !height_ok;
+            state_ = fault;
+            rl_requested_ = false;
+        }
+        *rl_requested_output_ = rl_requested_;
+    }
+
     void activate(const Feedback& f, bool prepared) {
         state_ = R4ClassicalDriveState::active;
         prepared_handoff_ = prepared;
@@ -380,9 +476,9 @@ private:
         });
     }
 
-    static bool preparation_pose(const Feedback& f) {
-        return std::ranges::all_of(f.sides, [](const Side& side) {
-            return std::abs(side.leg.length - preparation_length_target) <= .015
+    bool preparation_pose(const Feedback& f) const {
+        return std::ranges::all_of(f.sides, [this](const Side& side) {
+            return std::abs(side.leg.length - preparation_length_target_) <= .015
                 && std::abs(side.leg.swing) <= 10. * degree;
         });
     }
@@ -401,7 +497,7 @@ private:
             const std::size_t i = 2 * side;
             auto& length = preparation_length_ref_[side];
             auto& swing = preparation_swing_ref_[side];
-            length += std::clamp(preparation_length_target - length, -dt * preparation_length_rate,
+            length += std::clamp(preparation_length_target_ - length, -dt * preparation_length_rate,
                                  dt * preparation_length_rate);
             swing += std::clamp(-swing, -dt * preparation_swing_rate, dt * preparation_swing_rate);
             const double length_rate = leg.length_jac[0] * dq[i] + leg.length_jac[1] * dq[i + 1];
@@ -418,7 +514,7 @@ private:
                     spring_engage * limited_radial + engage * swing_torque,
                     -preparation_torque_limit, preparation_torque_limit);
             }
-            settled = settled && std::abs(length - preparation_length_target) <= .001 && std::abs(swing) <= degree
+            settled = settled && std::abs(length - preparation_length_target_) <= .001 && std::abs(swing) <= degree
                 && std::abs(length_rate) <= .04 && std::abs(swing_rate) <= .25;
         }
         preparation_settled_ticks_ = settled ? std::min(preparation_settled_ticks_ + 1, 100) : 0;
@@ -507,7 +603,10 @@ private:
         obs[39] = 1.;
     }
 
-    const bool calibrated_, vmc_preparation_;
+    const bool calibrated_, vmc_preparation_, rl_handoff_;
+    const double preparation_length_target_;
+    bool last_dual_middle_{}, last_left_middle_right_up_{}, rl_requested_{};
+    int rl_settled_ticks_{};
     const std::array<double, 4> offsets_;
     const r4_vmc::Calibration springs_;
     const r4_vmc::WheelMap wheel_map_;
@@ -533,10 +632,16 @@ private:
     InputInterface<rmcs_msgs::ChassisMode> mode_;
     InputInterface<bool> enabled_, stop_, ready_, remote_fresh_;
     InputInterface<int> blockers_;
-    InputInterface<std::size_t> reset_count_;
+    InputInterface<std::size_t> reset_count_, update_count_;
     OutputInterface<int> state_output_;
     OutputInterface<double> engage_;
     OutputInterface<bool> valid_, vmc_valid_, preparation_ready_output_, spin_active_output_;
+    OutputInterface<bool> rl_requested_output_, rl_height_fault_output_;
+    OutputInterface<std::size_t> rl_switch_up_tick_;
+    OutputInterface<int> rl_capture_prior_ticks_;
+    OutputInterface<bool> rl_capture_settled_, rl_capture_flat_mode_, rl_capture_movement_key_;
+    OutputInterface<std::array<double, 2>> rl_capture_switches_, rl_capture_stick_peak_;
+    OutputInterface<std::vector<double>> rl_support_height_;
     OutputInterface<double> yaw_rate_reference_output_, roll_measured_output_, roll_corrected_output_;
     OutputInterface<wheel_leg::LegVector> preparation_effort_;
     OutputInterface<std::vector<double>> swing_output_;

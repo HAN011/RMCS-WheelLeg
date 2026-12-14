@@ -2,6 +2,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -23,7 +24,6 @@ public:
         register_input("/r4_classical/flat/state", state_);
         register_input("/r4_classical/raw_effort", baseline_);
         register_input("/r4_classical/model_effort_valid", baseline_valid_);
-        register_input("/r4_classical/flat/preparation_effort", preparation_, false);
         register_input("/r4_classical/flat/engage", engage_);
         register_input("/r4_classical/line_b/length", length_);
         register_output("/r4_classical/line_b/effort", effort_, std::vector<double>(6));
@@ -43,19 +43,13 @@ public:
         std::ranges::fill(*effort_, 0.);
         const auto drive_state = static_cast<R4ClassicalDriveState>(*state_);
         const auto& baseline = *baseline_;
-        const auto preparation = preparation_.ready() ? *preparation_ : wheel_leg::LegVector{};
         if (!gating_.active(drive_state, *observation_valid_ && *baseline_valid_ && valid_flat_effort(baseline))) {
-            if (gating_.preparing(drive_state, preparation))
-                transport_.record({preparation[0], preparation[1], 0.,
-                                   preparation[2], preparation[3], 0.});
-            else
-                transport_ = {};
             grid_ = -1;
             return;
         }
 
-        // R10 owns spin and its braking phase. Keep recording the actual fallback command.
-        if (*engage_ == 1. && !*spin_) {
+        // R10 owns spin/braking. A completed handoff no longer needs a classical solve.
+        if (*engage_ == 1. && !*spin_ && !rl_controls_) {
             *attempted_ = true;
             const auto start = std::chrono::steady_clock::now();
             r4_line_b::MotorTorque motor{};
@@ -67,11 +61,33 @@ public:
         }
         if (!*valid_)
             grid_ = -1;  // Reset the QP warm start; retain the command history on fallback.
-        const auto& selected = *valid_ ? *effort_ : baseline;
-        transport_.record(gating_.model_command(selected, *engage_, preparation));
     }
 
 private:
+    class AppliedCommand final : public rmcs_executor::Component {
+    public:
+        explicit AppliedCommand(R4LineBMpc& mpc) : mpc_(mpc) {
+            register_input("/r4_classical/line_b/applied", applied_);
+            register_input("/r4_classical/flat/rl_blend", rl_blend_);
+        }
+
+        void update() override {
+            mpc_.rl_controls_ = *rl_blend_ == 1.;
+            // Use the command that passed the gate, including any RL blend.
+            if (applied_->has_value() && !mpc_.rl_controls_)
+                mpc_.transport_.record(**applied_);
+            else {
+                mpc_.transport_ = {};
+                mpc_.grid_ = -1;
+            }
+        }
+
+    private:
+        R4LineBMpc& mpc_;
+        InputInterface<std::optional<r4_line_b::MotorTorque>> applied_;
+        InputInterface<double> rl_blend_;
+    };
+
     bool candidate(r4_line_b::MotorTorque& motor) {
         const auto& obs = *observation_;
         if (obs.size() != 40 || !std::ranges::all_of(obs, [](double x) { return std::isfinite(x); }))
@@ -103,15 +119,17 @@ private:
     R4ClassicalGating gating_;
     r4_line_b::Transport transport_;
     int grid_ = -1;
+    bool rl_controls_ = false;
     InputInterface<double> rate_, engage_;
     InputInterface<int> state_;
     InputInterface<std::vector<double>> observation_, baseline_;
     InputInterface<std::array<double, 3>> length_;
-    InputInterface<wheel_leg::LegVector> preparation_;
     InputInterface<bool> baseline_valid_, observation_valid_, spin_;
     OutputInterface<std::vector<double>> effort_;
     OutputInterface<bool> valid_, attempted_;
     OutputInterface<double> duration_;
+    std::shared_ptr<rmcs_executor::Component> applied_command_ =
+        create_partner_component<AppliedCommand>(get_component_name() + "_applied", *this);
 };
 
 } // namespace rmcs_core::controller::chassis

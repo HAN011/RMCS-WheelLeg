@@ -337,7 +337,8 @@ public:
     // Clear faults and acknowledge startup before streaming torque commands.
     std::optional<CanPacket8> generate_drive_command(
         bool requested,
-        LkMotorDriveScheduler::Clock::time_point now = LkMotorDriveScheduler::Clock::now()) {
+        LkMotorDriveScheduler::Clock::time_point now = LkMotorDriveScheduler::Clock::now(),
+        std::optional<double> torque = std::nullopt) {
         const auto received_ns = status1_received_ns_.load(std::memory_order_acquire);
         const auto status = status1();
         const LkMotorDriveScheduler::Feedback feedback{
@@ -354,7 +355,7 @@ public:
         case Action::kClearError: return generate_clear_error_command();
         case Action::kEnable: return generate_startup_command();
         case Action::kDisable: return generate_disable_command();
-        case Action::kTorque: return generate_torque_command();
+        case Action::kTorque: return generate_torque_command(torque.value_or(control_torque()));
         case Action::kErrorPoll: return generate_error_status_request();
         }
         std::unreachable();

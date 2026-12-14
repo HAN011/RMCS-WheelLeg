@@ -41,3 +41,16 @@ python3 r4_mpc/verify_hil.py --project "$project" --snapshot "$project/control/m
 ```
 
 仿真用 PipeFeedback 替代硬件，注入 R10 横滚零偏。测试包括站立、前后平动、变腿长、旋转与退出、双下、失联、倾倒、编码器和 IMU 失效、VMC 越界、固定姿态准备接管。最后在不推进物理的单拍注入极端轮速以验证同拍回退，随后重新使能。报告中的常规求解统计截至注入测试之前，CSV 包含故障注入和恢复。PipeFeedback 读到 EOF 后会再触发一次关机更新。固定姿态检查只覆盖状态和力矩交接，尚需实车台架核实收腿受力和实时性。
+
+## 平动部署基线上的 MPC-RL
+
+本入口从 `r4-flat-deployment-20261214` 生成实车配置，保留 500 µs EtherCAT、左右腿分时发送、手动云台、本车 Roll 零点及 u10000 默认跟随。平地切入后由 `b9386c7` 的 Line B MPC 输出，速度参考限幅 ±0.30 m/s、斜率 0.30 m/s²。渐入、小陀螺及 MPC 求解无效时沿用 R10 的原版备用路径。右拨杆上拨沿用 100 ms 接管渐变，完全接管后停止尝试 MPC 求解。
+
+在 Jazzy/GCC 14 的 x86-64 环境运行。构建需要原平动部署线使用的 `librmcs-sdk/07342559`，打包会校验冻结目录，再用其中的 500 µs 静态库重链核心库。
+
+```bash
+bash r4_mpc/build.sh
+bash r4_mpc/package_mpc_rl.sh /path/to/r4-flat-deployment-20261214 /path/to/new-mpc-rl
+```
+
+将部署包放进车端现有容器，使用 `bash run.sh ethercat-locked` 回读失能数据。现场确认后，`bash run.sh ethercat-confirmed` 使用冻结基线的本车标定。两个入口分别在 `records/` 保存生效配置和日志，要求车端网口由本次进程独占。

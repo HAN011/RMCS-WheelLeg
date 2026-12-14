@@ -22,7 +22,26 @@ if(RMCS_ENABLE_ULTRA_ETHERCAT)
     set(LIBRMCS_ENABLE_ETHERCAT ON)
 endif()
 
-if(RMCS_LIBRMCS_SOURCE_DIR)
+# Prefer the verified vehicle SDK when present on the matching target.
+set(vehicle_sdk "${CMAKE_CURRENT_SOURCE_DIR}/../../../librmcs-sdk/07342559")
+if(RMCS_ENABLE_ULTRA_ETHERCAT AND NOT RMCS_LIBRMCS_SOURCE_DIR
+   AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$"
+   AND IS_DIRECTORY "${vehicle_sdk}")
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/07342559.sha256" sdk_hashes)
+    foreach(entry IN LISTS sdk_hashes)
+        string(SUBSTRING "${entry}" 0 64 expected)
+        string(SUBSTRING "${entry}" 66 -1 relative_path)
+        file(SHA256 "${vehicle_sdk}/${relative_path}" actual)
+        if(NOT actual STREQUAL expected)
+            message(FATAL_ERROR "Vehicle SDK checksum mismatch: ${relative_path}")
+        endif()
+    endforeach()
+    message(STATUS "Using verified EtherCAT SDK from vehicle build 07342559")
+    add_library(librmcs-sdk INTERFACE)
+    target_include_directories(librmcs-sdk INTERFACE "${vehicle_sdk}/include")
+    target_link_libraries(librmcs-sdk INTERFACE
+        "${vehicle_sdk}/lib/liblibrmcs-sdk.a" "${vehicle_sdk}/lib/liblibrmcs_soem.a" usb-1.0)
+elseif(RMCS_LIBRMCS_SOURCE_DIR)
     cmake_path(ABSOLUTE_PATH RMCS_LIBRMCS_SOURCE_DIR NORMALIZE)
     set(librmcs_cmake_source_dir "${RMCS_LIBRMCS_SOURCE_DIR}")
     if(NOT EXISTS "${librmcs_cmake_source_dir}/CMakeLists.txt")
