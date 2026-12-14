@@ -6,10 +6,10 @@ here="$(cd "$(dirname "$0")" && pwd)"
 export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST ROS_DOMAIN_ID=187 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export ROS_LOG_DIR="$PWD/roslog"
 ulimit -c 0
+executor="$(ros2 pkg prefix rmcs_executor)/lib/rmcs_executor/rmcs_executor"
 python3 "$here/prepare.py"
 export AMENT_PREFIX_PATH="$PWD/mock:$AMENT_PREFIX_PATH" LD_LIBRARY_PATH="$PWD/mock/lib:$LD_LIBRARY_PATH"
 test "$(ros2 pkg prefix rmcs_core)" = "$PWD/mock"
-executor="$(ros2 pkg prefix rmcs_executor)/lib/rmcs_executor/rmcs_executor"
 for mode in staggered alternate exchange sync500 passive; do
     unset R4_TEST_PASSIVE R4_TEST_SYNC500 R4_TEST_ALTERNATE R4_TEST_STAGGERED
     if [[ $mode == staggered ]]; then export R4_TEST_STAGGERED=1; fi

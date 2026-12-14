@@ -18,8 +18,12 @@ install = root / "rmcs_ws/install"
 out = Path.cwd()
 mock = out / "mock"
 (mock / "lib").mkdir(exist_ok=True, parents=True)
-for path in ["share/ament_index", "share/rmcs_core"]:
-    shutil.copytree(install / path, mock / path, dirs_exist_ok=True)
+# Only overlay the mocked package. Other packages still load from the real install.
+for resource in (install / "share/ament_index/resource_index").glob("*/rmcs_core"):
+    target = mock / resource.relative_to(install)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(resource, target)
+shutil.copytree(install / "share/rmcs_core", mock / "share/rmcs_core", dirs_exist_ok=True)
 info = next(x for x in json.loads((build / "compile_commands.json").read_text())
             if x["file"].endswith("/r4_ethercat.cpp"))
 src = Path(info["file"])
