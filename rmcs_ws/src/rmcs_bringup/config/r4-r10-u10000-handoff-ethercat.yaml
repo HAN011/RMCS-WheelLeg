@@ -1,4 +1,4 @@
-# Receive-only EtherCAT handoff diagnostics. Verify IMU alignment and offsets before use.
+# EtherCAT exchange with calibration locked: disabled legs and zero wheel current.
 rmcs_executor:
   ros__parameters:
     update_rate: 1000.0
@@ -20,11 +20,11 @@ wheel_leg:
     ethercat_interface_bottom_board: "en[op]*"
     # Sensor frame, rad/s. Leave zero until calibrated for this installation.
     chassis_imu_gyro_bias_rad_per_sec: [0.0, 0.0, 0.0]
-    receive_only: true
+    # One wheel frame and all four DM frames per tick. True suppresses motor frames.
+    receive_only: false
     yaw_motor_zero_point: 58379
     dm_arming_timeout_ms: 100.0
     require_dm_arming_ack: true
-    alternate_leg_can: true
     motor_feedback_timeout_ms: 20.0
 
 wheel_leg_chassis_controller:
@@ -181,6 +181,7 @@ value_collector:
       - /r4_classical/raw_effort
       - /wheel_leg/remote_fresh
       - /wheel_leg/ethercat/connected
+      - /wheel_leg/ethercat/tx_sequence
       - /wheel_leg/ethercat/reconnect_count
       - /wheel_leg/feedback_available
       - /wheel_leg/feedback_fresh
@@ -190,6 +191,8 @@ value_collector:
       - /wheel_leg/imu/acceleration
       - /wheel_leg/imu/sequence
       - /wheel_leg/imu/last_steady_ns
+      - /wheel_leg/imu/filtered_sequence
+      - /wheel_leg/imu/filtered_steady_ns
       - /wheel_leg/imu/acceleration_sequence
       - /wheel_leg/imu/acceleration_steady_ns
       - /wheel_leg/left_hip_joint/feedback_sequence

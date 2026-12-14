@@ -98,7 +98,6 @@ private:
                     .set_reduction_ratio(15.62));
 
             require_dm_arming_ack_ = wheel_leg.get_parameter_or<bool>("require_dm_arming_ack", false);
-            alternate_leg_can_ = wheel_leg.get_parameter_or<bool>("alternate_leg_can", false);
             const auto arming_ms = wheel_leg.get_parameter_or<double>("dm_arming_timeout_ms", 100.);
             const auto feedback_ms =
                 wheel_leg.get_parameter_or<double>("motor_feedback_timeout_ms", 20.);
@@ -145,12 +144,15 @@ private:
             for (std::size_t i = 0; i < joints.size(); ++i)
                 motor_feedback_[i].bind(wheel_leg, "/wheel_leg/" + joints[i] + "/feedback_");
             gyro_feedback_.bind(wheel_leg, "/wheel_leg/imu/", "last_steady_ns");
+            filtered_feedback_.bind(wheel_leg, "/wheel_leg/imu/filtered_");
             accel_feedback_.bind(wheel_leg, "/wheel_leg/imu/acceleration_");
             wheel_leg.register_output("/wheel_leg/feedback_available", available_, false);
             wheel_leg.register_output("/wheel_leg/feedback_fresh", fresh_, false);
             wheel_leg.register_output("/wheel_leg/dm_control_ready", dm_ready_, false);
             wheel_leg.register_output("/wheel_leg/dr16_fresh", dr16_fresh_, false);
             wheel_leg.register_output("/wheel_leg/ethercat/connected", connected_, false);
+            wheel_leg.register_output(
+                "/wheel_leg/ethercat/tx_sequence", tx_sequence_, std::uint64_t{0});
             wheel_leg.register_output(
                 "/wheel_leg/ethercat/reconnect_count", reconnect_count_, std::uint64_t{0});
             wheel_leg.register_output("/wheel_leg/remote_fresh", remote_fresh_, false);
@@ -159,9 +161,8 @@ private:
 
             wheel_leg.remote_control_->register_dr16(&dr16_);
             open_board();
-            if (receive_only_)
-                reconnect_thread_ =
-                    std::jthread([this](std::stop_token stop) { reconnect_loop(stop); });
+            reconnect_thread_ =
+                std::jthread([this](std::stop_token stop) { reconnect_loop(stop); });
         }
 
         ~ChassisBoard() override {
@@ -174,7 +175,7 @@ private:
         }
 
         void update() {
-            // The worker owns the board and filter exclusively during a receive-only reconnect.
+            // Only the worker can touch the board and filter while reconnecting.
             const bool reconnecting = reconnecting_.load(std::memory_order_acquire);
             *connected_ = !reconnecting && board_->connected();
             *reconnect_count_ = reconnects_.load(std::memory_order_relaxed);
@@ -197,6 +198,8 @@ private:
             for (auto& motor : motor_feedback_)
                 motor.publish(*connected_);
             gyro_feedback_.publish(*connected_);
+            filtered_feedback_.publish(*connected_);
+            *tx_sequence_ = tx_count_;
             accel_feedback_.publish(*connected_);
             if (*connected_) {
                 if (const auto snapshot = bmi088_->snapshot()) {
@@ -209,40 +212,37 @@ private:
                     acceleration_[2].load(std::memory_order_relaxed)};
             }
             update_control_ready();
-            if (receive_only_ && !reconnecting && !*connected_) {
+            if (!reconnecting && !*connected_) {
                 reconnecting_.store(true, std::memory_order_release);
                 reconnect_request_.release();
             }
         }
 
         void command_update() {
-            if (receive_only_ || !board_->connected())
+            // Both partners run on the same executor thread. If update handed off the
+            // session, never transmit until a new update has sampled the new board.
+            if (receive_only_ || !*connected_ || reconnecting_.load(std::memory_order_acquire)
+                || !board_->connected())
                 return;
             using namespace device;
 
-            auto builder = board_->start_transmit();
-            builder.can_transmit(
-                Spec::kCans.kCan0,
-                {.can_id = 0x200,
-                 .can_data =
-                     CanPacket8{
-                         chassis_left_wheel_motor_.generate_command(),
-                         chassis_right_wheel_motor_.generate_command(),
-                         CanPacket8::PaddingQuarter{}, CanPacket8::PaddingQuarter{}}
-                         .as_bytes()});
-
-            const auto send_leg_command = [&](const Spec::Can& can, DmMotor& motor, bool due) {
-                // Disable immediately even if the motor is between its regular transmit slots.
-                if (!alternate_leg_can_ || due || motor.requires_immediate_disable())
+            {
+                auto builder = board_->start_transmit();
+                builder.can_transmit(
+                    Spec::kCans.kCan0,
+                    {.can_id = 0x200,
+                     .can_data =
+                         CanPacket8{
+                             chassis_left_wheel_motor_.generate_command(),
+                             chassis_right_wheel_motor_.generate_command(),
+                             CanPacket8::PaddingQuarter{}, CanPacket8::PaddingQuarter{}}
+                             .as_bytes()});
+                for (const auto& leg : leg_channels_)
                     builder.can_transmit(
-                        can, {.can_id = motor.send_id(),
-                              .can_data = motor.generate_command().as_bytes()});
-            };
-            send_leg_command(Spec::kCans.kCan1, chassis_left_hip_motor_, poll_left_leg_);
-            send_leg_command(Spec::kCans.kCan1, chassis_right_hip_motor_, !poll_left_leg_);
-            send_leg_command(Spec::kCans.kCan2, chassis_left_knee_motor_, poll_left_leg_);
-            send_leg_command(Spec::kCans.kCan2, chassis_right_knee_motor_, !poll_left_leg_);
-            poll_left_leg_ = !poll_left_leg_;
+                        leg.bus, {.can_id = leg.motor.send_id(),
+                                  .can_data = leg.motor.generate_command().as_bytes()});
+            }
+            ++tx_count_;
         }
 
     private:
@@ -316,6 +316,7 @@ private:
                         for (auto& motor : motor_feedback_)
                             motor.invalidate();
                         gyro_feedback_.invalidate();
+                        filtered_feedback_.invalidate();
                         accel_feedback_.invalidate();
                         heading_ns_.store(0, std::memory_order_release);
                         remote_received_.store(false, std::memory_order_release);
@@ -352,7 +353,9 @@ private:
                     blockers |= 1 << i;
             }
             *fresh_ = *available_ && (blockers & 0x3f) == 0;
-            if (!feedback_fresh(now, *gyro_feedback_.timestamp, kImuTimeout))
+            // A received frame alone does not establish a usable orientation.
+            if (!feedback_fresh(now, *gyro_feedback_.timestamp, kImuTimeout)
+                || !feedback_fresh(now, *filtered_feedback_.timestamp, kImuTimeout))
                 blockers |= 1 << 6;
             const auto ready = [this](const device::DmMotor& motor) {
                 return require_dm_arming_ack_ ? motor.torque_ready() : motor.enabled();
@@ -377,21 +380,16 @@ private:
             const auto can_id = data.can_id;
 
             if (can == Spec::kCans.kCan0) {
-                if (can_id == 0x201)
+                if (can_id == chassis_left_wheel_motor_.recv_id())
                     store_motor_status(chassis_left_wheel_motor_, data.can_data, 4);
-                else if (can_id == 0x202)
+                else if (can_id == chassis_right_wheel_motor_.recv_id())
                     store_motor_status(chassis_right_wheel_motor_, data.can_data, 5);
-            } else if (can == Spec::kCans.kCan1) {
-                if (can_id == chassis_left_hip_motor_.master_id()) {
-                    store_motor_status(chassis_left_hip_motor_, data.can_data, 0);
-                } else if (can_id == chassis_right_hip_motor_.master_id()) {
-                    store_motor_status(chassis_right_hip_motor_, data.can_data, 2);
-                }
-            } else if (can == Spec::kCans.kCan2) {
-                if (can_id == chassis_left_knee_motor_.master_id()) {
-                    store_motor_status(chassis_left_knee_motor_, data.can_data, 1);
-                } else if (can_id == chassis_right_knee_motor_.master_id()) {
-                    store_motor_status(chassis_right_knee_motor_, data.can_data, 3);
+            } else if (can == Spec::kCans.kCan1 || can == Spec::kCans.kCan2) {
+                for (const auto& leg : leg_channels_) {
+                    if (can == leg.bus && can_id == leg.motor.master_id()) {
+                        store_motor_status(leg.motor, data.can_data, leg.feedback_index);
+                        return;
+                    }
                 }
             } else if (can == Spec::kCans.kCan3) {
                 if (can_id == 0x141) {
@@ -430,14 +428,14 @@ private:
         }
 
         void accelerometer_receive_callback(const View::ImuAccelerometer& data) override {
-            // BMI088 +/-6 g range, transformed by the chassis Ry(pi) mounting.
-            Eigen::Vector3d acceleration =
+            // Use the same sensor-to-body rotation as the attitude filter.
+            const Eigen::Vector3d raw_acceleration =
                 Eigen::Vector3d{
                     static_cast<double>(data.x), static_cast<double>(data.y),
                     static_cast<double>(data.z)}
                 * (6.0 * 9.81 / 32767.0);
-            acceleration.x() = -acceleration.x();
-            acceleration.z() = -acceleration.z();
+            const Eigen::Vector3d acceleration =
+                imu_config_.body_to_sensor.transpose() * raw_acceleration;
             for (int i = 0; i < 3; ++i)
                 acceleration_[i].store(acceleration[i], std::memory_order_relaxed);
             const auto timestamp = board_clock_lifter_.advance_timebase(data.timestamp_quarter_us);
@@ -446,11 +444,13 @@ private:
         }
 
         void gyroscope_receive_callback(const View::ImuGyroscope& data) override {
+            // WheelLeg timestamps the callback before board-clock lifting and EKF validation.
+            gyro_feedback_.record();
             const auto timestamp = board_clock_lifter_.lift_timestamp(data.timestamp_quarter_us);
             if (!timestamp.has_value())
                 return;
             if (bmi088_->try_update_with_gyroscope_sample(data.x, data.y, data.z, *timestamp))
-                gyro_feedback_.record();
+                filtered_feedback_.record();
         }
 
         // Publish a matching sequence/timestamp pair. Never wait for a callback on the 1 kHz thread.
@@ -498,13 +498,24 @@ private:
         OutputInterface<bool> control_ready_;
         OutputInterface<int> ready_blockers_;
         bool require_dm_arming_ack_ = false;
-        bool alternate_leg_can_ = false;
-        bool poll_left_leg_ = true;
+        // Wire order is LH, RH, LK, RK. Published joint order is LH, LK, RH, RK.
+        struct LegChannel {
+            const Spec::Can& bus;
+            device::DmMotor& motor;
+            std::size_t feedback_index;
+        };
+        const std::array<LegChannel, 4> leg_channels_{{
+            {Spec::kCans.kCan1, chassis_left_hip_motor_, 0},
+            {Spec::kCans.kCan1, chassis_right_hip_motor_, 2},
+            {Spec::kCans.kCan2, chassis_left_knee_motor_, 1},
+            {Spec::kCans.kCan2, chassis_right_knee_motor_, 3},
+        }};
         std::uint64_t motor_feedback_timeout_ns_ = 20'000'000;
         std::array<Feedback, 6> motor_feedback_;
-        Feedback gyro_feedback_, accel_feedback_;
+        Feedback gyro_feedback_, filtered_feedback_, accel_feedback_;
         OutputInterface<bool> available_, fresh_, dm_ready_, dr16_fresh_, connected_;
-        OutputInterface<std::uint64_t> reconnect_count_;
+        OutputInterface<std::uint64_t> reconnect_count_, tx_sequence_;
+        std::uint64_t tx_count_ = 0;
 
         device::LkMotor heading_;
         device::Dr16 dr16_;

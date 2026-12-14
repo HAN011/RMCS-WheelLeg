@@ -1,16 +1,28 @@
-# LQR-RL 的 EtherCAT 只接收配置
+# LQR-RL 的 EtherCAT 底盘收发
 
-入口为 `r4-r10-u10000-handoff-ethercat.yaml`。主循环 1 kHz，RL 策略 50 Hz。保留 R10 和 u10000 的观测及切换接口。当前配置保持 `receive_only: true` 和 `calibration_confirmed: false`。主站仍占用网口并交换周期数据。原 USB 入口没有改动。
+入口为 `r4-r10-u10000-handoff-ethercat.yaml`。以 RMCS 上游 `a78ab876e97420f44ffafbc0532a52b7b1edacd5` 的 `WheelLeg::ChassisBoard` 为六轴收发和 IMU 回调的参考。本线保留独立的 `R4Ethercat` 组件，R10 与 u10000 的观测、力矩门控、切换逻辑及原 USB 入口不变。主循环 1 kHz，RL 策略 50 Hz。
 
-## 版本与构建
+**默认入口会发帧**。`receive_only: false` 配合 `calibration_confirmed: false`，每拍两轮电流为零，四腿发送失能命令。该模式会改变电机状态，不可与其他主站同时使用。需要纯监听时保留 `receive_only: true`，此时不发送电机命令，但 EtherCAT 主站依然占用网口并交换周期数据。未配置 `receive_only` 时组件默认只接收。
 
-参考车端 `librmcs_core.so` 的 SHA-256 为 `07342559df2ea4a179eee1af0ea5600a3d569d4a327891757147d30ab356004b`。未取得该二进制的确切构建提交。底层使用车端回读的 SDK 和 SOEM，保留本线 R4Ethercat，网口解析、后台重连和传感器坐标系零偏参数参考上游 `dev/wheel_leg_real2sim` 的 `a78ab87`。车端辨识配置中的反馈超时设置不适用于本线，本线仍按 20 ms 判断电机与 IMU 反馈时效。
+## 六轴接口
+
+| 通道 | 每拍发送 | 接收与发布 |
+| --- | --- | --- |
+| CAN0 | 两轮共用一帧，其余槽位补零 | 左、右轮分别发布在索引 4、5 |
+| CAN1 | 左髋、右髋各一帧 | 左、右髋分别发布在索引 0、2 |
+| CAN2 | 左膝、右膝各一帧 | 左、右膝分别发布在索引 1、3 |
+
+- 沿用上游四腿同拍发送顺序，移除本插件的左右轮询。收发共用通道映射。接收时按总线和主站 ID 匹配，忽略扩展帧、远程帧、非 8 字节帧和设备 ID 错误的腿反馈。两轮沿用 15.62 减速比。腿侧保持力矩接口。
+- 仅适配底盘六轴。保留本线被动航向反馈、遥控时效检查、使能回执和独立的 20 ms 反馈检查。保留 SDK 版本校验。收发和只接收均支持后台重连，重连时清空有效时间，板时钟和姿态滤波重新初始化。
+- `/wheel_leg/ethercat/tx_sequence` 在下一拍反映已完成打包的五帧批次数，无法证明实际总线送达。六轴 `feedback_sequence` 和 `feedback_steady_ns` 反映主机收到的有效反馈。断连时清零时间戳，序号继续累计。`feedback_available` 代表本次连接已收到全部六轴反馈，`feedback_fresh` 还要求六轴均在有效期内。
+- `/wheel_leg/imu/last_steady_ns` 和 `sequence` 统计收到的陀螺仪样本，包括板时钟尚未建立时的样本。`filtered_steady_ns` 和 `filtered_sequence` 只统计成功更新姿态的样本。两个时间戳均须有效。`chassis_imu_gyro_bias_rad_per_sec` 在传感器坐标系扣除，默认全零，沿用本线安装标定设置。配置不直接套用其他车辆的标定值。
+
+## SDK 与构建
+
+`07342559` 是之前车端核心库的 SHA-256 前缀，用于标识已回读的 SDK 来源。协议源码以本次指定的 `a78ab87` 为准。
 
 Linux x86-64 构建在启用 EtherCAT、未显式指定 `RMCS_LIBRMCS_SOURCE_DIR` 且仓库根目录存在 `librmcs-sdk/07342559/` 时，使用该目录下的 `include/librmcs`、`lib/liblibrmcs-sdk.a` 和 `lib/liblibrmcs_soem.a`。CMake 会校验 `rmcs_ws/src/rmcs_core/cmake/07342559.sha256`。SDK 在本地忽略目录中，单独克隆 Git 不会带上它。缺少目录时仍按原有构建逻辑选择依赖。核对配置日志中的 `Using verified EtherCAT SDK from vehicle build 07342559` 及最终链接路径。不要把本线生成的核心库哈希与车端整库哈希等同。
 
-## 记录与复核
+## 离线回归
 
-- `en[op]*` 只允许唯一匹配。只接收模式下，掉线后在后台重建 SDK 会话、板时钟和 IMU 滤波器。连接计数记录重新打开会话的次数。反馈是否恢复另看六轴和 IMU 的时间戳。
-- `feedback_available` 表示本次连接已收到全部六轴反馈，`feedback_fresh` 还要求六轴反馈均在有效期内。`dm_control_ready` 按本线四腿回执与反馈时效计算。原有 `control_ready` 及阻塞位仍独立生效。只接收模式下第 13 位始终置位。
-- 六轴和加速度计序号统计收到的有效样本，IMU 序号统计成功更新滤波器的陀螺仪样本。序号跨重连递增，断连时时间戳置零。这些是主机计数，不能单独据此判断总线丢包率。
-- `chassis_imu_gyro_bias_rad_per_sec` 为传感器坐标系的三轴零偏，单位 rad/s，在安装旋转前扣除。默认全零。车端日志里的机体角速度均值不能直接填入。原有横滚零位仍须按实际安装复核。
+在已加载 Jazzy、依赖包与本线合并安装环境的 Ubuntu 构建容器内，设置 `RMCS_PATH` 指向本线，然后在单独的结果目录中执行 `bash "$RMCS_PATH/tests/ethercat/run.sh"`。测试使用实际执行器和模型，以模拟板替代硬件，不打开实际网卡。模拟板在收到对应的腿命令后才返回该轴反馈。测试检查锁定时的发帧内容、轴序、错误帧过滤、逐轴超时、断线重连、原始和滤波计数、只接收对照。模拟结果不能证明实际电机响应、带载稳定性或控制切换通过。
