@@ -38,8 +38,12 @@ public:
         register_input("/remote/mouse/velocity", mouse_velocity_);
         register_input("/remote/mouse", mouse_);
 
-        register_input("/auto_aim/should_control", auto_aim_should_control_, false);
-        register_input("/auto_aim/control_direction", auto_aim_control_direction_, false);
+        if (!get_parameter_or<bool>("manual_only", false)) {
+            register_input("/auto_aim/should_control", auto_aim_should_control_, false);
+            register_input("/auto_aim/control_direction", auto_aim_control_direction_, false);
+        }
+        if (get_parameter_or<bool>("require_feedback_fresh", false))
+            register_input("/gimbal/manual_feedback_fresh", feedback_fresh_);
         register_input("/wheel_leg/recovery/yaw_align_active", recovery_yaw_active_, false);
         register_input("/gimbal/yaw/angle", recovery_yaw_, false);
 
@@ -96,6 +100,7 @@ public:
         using namespace rmcs_msgs;
         if ((switch_left == Switch::UNKNOWN || switch_right == Switch::UNKNOWN)
             || (switch_left == Switch::DOWN && switch_right == Switch::DOWN)
+            || (feedback_fresh_.ready() && !*feedback_fresh_)
             || (classical_remote_ && !*classical_enabled_)
             || (flat_classical_only_ && !*flat_active_)) {
             recovery_yaw_alignment_.reset();
@@ -172,7 +177,7 @@ private:
     InputInterface<rmcs_msgs::ChassisMode> chassis_mode_;
     InputInterface<BaseLink::DirectionVector> chassis_velocity_;
 
-    InputInterface<bool> auto_aim_should_control_;
+    InputInterface<bool> feedback_fresh_, auto_aim_should_control_;
     InputInterface<Eigen::Vector3d> auto_aim_control_direction_;
     InputInterface<bool> recovery_yaw_active_;
     InputInterface<double> recovery_yaw_;

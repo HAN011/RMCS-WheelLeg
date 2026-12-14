@@ -37,11 +37,13 @@
 
 `/gimbal/yaw/raw_angle` 为原始计数，`/gimbal/yaw/angle` 为按零点换算的弧度值。未收到有效帧时也可能有数值，分析时应核对有效位和接收时间。
 
-## 云台当前位置保持
+## 手动云台
 
-默认入口只读取航向编码器。实车配置可设置 `wheel_leg.gimbal_hold_enabled: true`，同时指定 `board_serial_gimbal_board` 与 `pitch_motor_zero_point`。偏航沿用 EtherCAT 底板，俯仰沿用原 USB 云台板。双轴在遥控有效、控制已使能、底盘驱动激活时捕获当前相对角度，并在驱动接口各限制到 ±1.0 N·m。首次使能前只读取两轴状态。使能撤销或角度反馈超时后连续发送零电流。轴反馈超时后须退出使能再恢复。
+默认入口只读取航向编码器。实车配置可设置 `wheel_leg.gimbal_manual_enabled: true`，同时指定 `board_serial_gimbal_board` 与 `pitch_motor_zero_point`，并加载 `SimpleGimbalController` 及双轴角度环、速度环和前馈组件。偏航沿用 EtherCAT 底板，俯仰和云台 IMU 沿用原 USB 板。R10 的手动配置用左摇杆控制两轴，并在松杆后保持参考方向。驱动接口每轴限幅 ±3.0 N·m。
 
-`/gimbal/{yaw,pitch}/drive_phase` 记录驱动阶段（0 失能、1 清错、2 使能中、3 工作）。`/gimbal/{yaw,pitch}/hold_current_raw` 记录主机打包的电流字段。编码器角度和电机回报力矩仍独立记录。
+驱动要求遥控有效、控制已使能、底盘驱动激活、双轴编码器与云台 IMU 反馈新鲜。首次使能前只读取两轴状态。使能撤销或反馈超时后连续发送零电流。反馈超时后须退出使能再恢复。
+
+`/gimbal/{yaw,pitch}/drive_phase` 记录驱动阶段（0 失能、1 清错、2 使能中、3 工作）。`/gimbal/{yaw,pitch}/command_current_raw` 记录主机打包的电流字段。`/gimbal/manual_feedback_fresh` 反映两轴角度及云台姿态的反馈有效性。
 
 ## SDK 与构建
 

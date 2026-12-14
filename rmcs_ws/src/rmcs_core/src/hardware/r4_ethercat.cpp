@@ -27,6 +27,7 @@
 #include <librmcs/board/rmcs_board_lite.hpp>
 #include <librmcs/board/rmcs_board_ultra.hpp>
 #include <rclcpp/node.hpp>
+#include <rmcs_description/tf_description.hpp>
 #include <rmcs_executor/component.hpp>
 
 #include "hardware/device/bmi088_ekf.hpp"
@@ -50,14 +51,16 @@ public:
               get_component_name(),
               rclcpp::NodeOptions{}.automatically_declare_parameters_from_overrides(true)) {
         remote_control_ = std::make_unique<device::RemoteControl>(*this);
-        if (get_parameter_or<bool>("gimbal_hold_enabled", false)) {
+        if (get_parameter_or<bool>("gimbal_manual_enabled", false)) {
             if (get_parameter_or<bool>("receive_only", true)
                 || get_parameter_or<bool>("alternating_disabled_probe", false)
                 || !get_parameter_or<bool>("poll_heading_encoder", false))
-                throw std::invalid_argument("Gimbal hold requires the bidirectional control entry");
+                throw std::invalid_argument("Manual gimbal control requires the bidirectional control entry");
             command_component_->register_input("/chassis/control_enable", gimbal_control_enable_);
             command_component_->register_input("/r4_classical/flat/drive_active", flat_drive_active_);
             command_component_->register_input("/wheel_leg/remote_fresh", gimbal_remote_fresh_);
+            register_output("/tf", gimbal_tf_);
+            register_output("/gimbal/manual_feedback_fresh", gimbal_feedback_fresh_, false);
             pitch_board_ = std::make_unique<PitchBoard>(*this, *command_component_);
         }
         chassis_board_ = std::make_unique<ChassisBoard>(
@@ -67,8 +70,11 @@ public:
     void update() override {
         chassis_board_->update();
         remote_control_->update();
-        if (pitch_board_)
+        if (pitch_board_) {
             pitch_board_->update();
+            *gimbal_feedback_fresh_ =
+                chassis_board_->heading_fresh(steady_ns()) && pitch_board_->fresh();
+        }
     }
 
 private:
@@ -79,43 +85,31 @@ private:
                 .count());
     }
 
-    class GimbalHold {
+    class GimbalDrive {
     public:
-        GimbalHold(rmcs_executor::Component& node, const std::string& prefix) {
-            node.register_output(prefix + "/hold_current_raw", current_, 0);
+        GimbalDrive(rmcs_executor::Component& node, const std::string& prefix) {
+            node.register_output(prefix + "/command_current_raw", current_, 0);
             node.register_output(prefix + "/drive_phase", phase_, 0);
         }
 
-        device::CanPacket8 next(
-            device::LkMotor& motor, bool enabled, bool fresh,
-            device::LkMotorDriveScheduler::Clock::time_point now =
-                device::LkMotorDriveScheduler::Clock::now()) {
-            using Scheduler = device::LkMotorDriveScheduler;
-            constexpr double kp = 5.0; // N·m/rad
-            constexpr double kd = 0.5; // N·m·s/rad
-            constexpr double torque_limit = 1.0; // N·m at the driver interface
+        device::CanPacket8 next(device::LkMotor& motor, bool enabled, bool fresh) {
+            constexpr double torque_limit = 3.0; // N·m at the driver interface
+            const double target = motor.control_torque();
 
             if (!enabled)
                 feedback_lost_ = false;
             else if (!fresh)
                 feedback_lost_ = true;
 
-            const bool requested = enabled && !feedback_lost_;
-            const bool active = motor.drive_phase() == Scheduler::Phase::kActive;
-            if (!requested || !active)
-                reference_ = motor.angle();
-
-            const double error = std::remainder(reference_ - motor.angle(), 2. * std::numbers::pi);
-            const double torque = active
-                                    ? std::clamp(kp * error - kd * motor.velocity(),
-                                                 -torque_limit, torque_limit)
-                                    : 0.;
+            const bool requested = enabled && !feedback_lost_ && std::isfinite(target);
             auto packet = device::LkMotor::generate_status_request();
-            // Repeat zero-current commands after a drive attempt so a dropped stop
-            // frame cannot leave the previous torque request in effect.
+            // Repeat zero-current commands after a drive attempt.
             drive_attempted_ |= requested;
-            if (drive_attempted_)
-                packet = motor.generate_drive_command(requested, now, torque).value_or(packet);
+            if (drive_attempted_) {
+                packet = motor.generate_drive_command(
+                    requested, device::LkMotorDriveScheduler::Clock::now(),
+                    std::clamp(target, -torque_limit, torque_limit)).value_or(packet);
+            }
 
             *phase_ = static_cast<int>(motor.drive_phase());
             *current_ = 0;
@@ -130,15 +124,19 @@ private:
 
     private:
         OutputInterface<int> current_, phase_;
-        double reference_ = 0.;
         bool feedback_lost_ = false, drive_attempted_ = false;
     };
 
     class PitchBoard final : public librmcs::board::RmcsBoardLite::Callback {
     public:
         PitchBoard(R4Ethercat& node, rmcs_executor::Component& command)
-            : motor_(node, command, "/gimbal/pitch")
-            , hold_(node, "/gimbal/pitch") {
+            : tf_(node.gimbal_tf_)
+            , motor_(node, command, "/gimbal/pitch")
+            , drive_(node, "/gimbal/pitch")
+            , imu_(device::Bmi088Ekf::Config{
+                  .body_to_sensor =
+                      Eigen::AngleAxisd{std::numbers::pi / 2., Eigen::Vector3d::UnitZ()}
+                          .toRotationMatrix()}) {
             const auto serial = node.get_parameter("board_serial_gimbal_board").as_string();
             const auto zero = node.get_parameter("pitch_motor_zero_point").as_int();
             if (serial.empty() || zero < 0 || zero > 65535)
@@ -147,17 +145,32 @@ private:
                 device::LkMotor::Config{device::LkMotor::Type::kMG4010Ei10}
                     .set_encoder_zero_point(static_cast<int>(zero)));
             node.register_output("/gimbal/pitch/feedback_steady_ns", feedback_time_, std::uint64_t{0});
+            node.register_output("/gimbal/imu/feedback_steady_ns", imu_time_, std::uint64_t{0});
+            node.register_output("/gimbal/yaw/velocity_imu", yaw_velocity_, 0.);
+            node.register_output("/gimbal/pitch/velocity_imu", pitch_velocity_, 0.);
             board_ = std::make_unique<librmcs::board::RmcsBoardLite>(*this, serial);
         }
 
         void update() {
             motor_.update_status();
             *feedback_time_ = received_ns_.load(std::memory_order_acquire);
+            *imu_time_ = imu_ns_.load(std::memory_order_acquire);
+            const auto now = steady_ns();
+            fresh_ = feedback_fresh(now, *feedback_time_, 20'000'000)
+                  && feedback_fresh(now, *imu_time_, 20'000'000);
+            tf_->set_state<rmcs_description::YawLink, rmcs_description::PitchLink>(motor_.angle());
+            if (const auto snapshot = imu_.snapshot()) {
+                *yaw_velocity_ = snapshot->gyro_body.z();
+                *pitch_velocity_ = snapshot->gyro_body.y();
+                tf_->set_transform<rmcs_description::PitchLink, rmcs_description::OdomImu>(
+                    snapshot->orientation.conjugate());
+            }
         }
 
-        void command_update(bool enabled) {
-            auto packet = hold_.next(
-                motor_, enabled, feedback_fresh(steady_ns(), *feedback_time_, 20'000'000));
+        bool fresh() const { return fresh_; }
+
+        void command_update(bool enabled, bool fresh) {
+            auto packet = drive_.next(motor_, enabled, fresh);
             board_->start_transmit().can_transmit(
                 Spec::kCans.kCan0, {.can_id = kPitchId, .can_data = packet.as_bytes()});
         }
@@ -173,11 +186,27 @@ private:
                 received_ns_.store(steady_ns(), std::memory_order_release);
         }
 
+        void accelerometer_receive_callback(const View::ImuAccelerometer& data) override {
+            const auto time = clock_.advance_timebase(data.timestamp_quarter_us);
+            imu_.push_accelerometer_sample(data.x, data.y, data.z, time);
+        }
+
+        void gyroscope_receive_callback(const View::ImuGyroscope& data) override {
+            const auto time = clock_.lift_timestamp(data.timestamp_quarter_us);
+            if (time && imu_.try_update_with_gyroscope_sample(data.x, data.y, data.z, *time))
+                imu_ns_.store(steady_ns(), std::memory_order_release);
+        }
+
         static constexpr unsigned kPitchId = 0x142;
+        OutputInterface<rmcs_description::Tf>& tf_;
         device::LkMotor motor_;
-        GimbalHold hold_;
-        std::atomic<std::uint64_t> received_ns_{0};
-        OutputInterface<std::uint64_t> feedback_time_;
+        GimbalDrive drive_;
+        device::Bmi088Ekf imu_;
+        device::BoardClockLifter clock_;
+        std::atomic<std::uint64_t> received_ns_{0}, imu_ns_{0};
+        OutputInterface<std::uint64_t> feedback_time_, imu_time_;
+        OutputInterface<double> yaw_velocity_, pitch_velocity_;
+        bool fresh_ = false;
         std::unique_ptr<librmcs::board::RmcsBoardLite> board_;
     };
 
@@ -279,8 +308,11 @@ private:
             if (!wheel_leg.get_parameter("yaw_motor_zero_point", zero_point)
                 || zero_point < 0 || zero_point > 65535)
                 throw std::invalid_argument("Expected a 16-bit heading encoder offset");
-            if (wheel_leg.pitch_board_)
-                yaw_hold_.emplace(wheel_leg, "/gimbal/yaw");
+            if (wheel_leg.pitch_board_) {
+                yaw_drive_.emplace(wheel_leg, "/gimbal/yaw");
+                tf_ = &wheel_leg.gimbal_tf_;
+                gimbal_feedback_fresh_ = &wheel_leg.gimbal_feedback_fresh_;
+            }
             heading_.configure(
                 LkMotor::Config{LkMotor::Type::kMG4010Ei10}.set_encoder_zero_point(zero_point));
 
@@ -350,6 +382,10 @@ private:
             *heading_frames_ = heading_count_.load(std::memory_order_relaxed);
             heading_feedback_.publish(*connected_);
             heading_.update_status();
+            if (tf_) {
+                (*tf_)->set_state<rmcs_description::GimbalCenterLink, rmcs_description::YawLink>(
+                    heading_.angle());
+            }
             // RemoteControl disables the timeout of a lone DR16; re-enable it before each update
             // so a lost remote still resets the chassis.
             dr16_.set_timeout_enabled(true);
@@ -388,6 +424,11 @@ private:
                 reconnecting_.store(true, std::memory_order_release);
                 reconnect_request_.release();
             }
+        }
+
+        bool heading_fresh(std::uint64_t now) const {
+            return *connected_
+                && feedback_fresh(now, *heading_feedback_.timestamp, motor_feedback_timeout_ns_);
         }
 
         void command_update(bool gimbal_enabled) {
@@ -478,10 +519,10 @@ private:
         }
 
         void exchange_heading(auto& builder, bool gimbal_enabled = false) {
-            if (yaw_hold_) {
-                auto packet = yaw_hold_->next(
+            if (yaw_drive_) {
+                auto packet = yaw_drive_->next(
                     heading_, gimbal_enabled,
-                    feedback_fresh(steady_ns(), *heading_feedback_.timestamp, motor_feedback_timeout_ns_));
+                    **gimbal_feedback_fresh_ && heading_fresh(steady_ns()));
                 builder.can_transmit(
                     Spec::kCans.kCan3, {.can_id = kHeadingId, .can_data = packet.as_bytes()});
                 if (std::to_integer<unsigned>(packet.as_bytes()[0]) == 0x9C)
@@ -674,7 +715,7 @@ private:
             } else if (can == Spec::kCans.kCan3) {
                 if (can_id == kHeadingId) {
                     const bool has_angle = has_lk_angle(data.can_data);
-                    if (has_angle || yaw_hold_)
+                    if (has_angle || yaw_drive_)
                         heading_.store_status(data.can_data);
                     if (has_angle)
                         heading_feedback_.record();
@@ -804,7 +845,9 @@ private:
         std::uint64_t tx_count_ = 0, leg_tx_count_ = 0;
 
         device::LkMotor heading_;
-        std::optional<GimbalHold> yaw_hold_;
+        std::optional<GimbalDrive> yaw_drive_;
+        OutputInterface<rmcs_description::Tf>* tf_ = nullptr;
+        OutputInterface<bool>* gimbal_feedback_fresh_ = nullptr;
         device::Dr16 dr16_;
         std::atomic<bool> remote_received_{false};
         OutputInterface<bool> remote_fresh_;
@@ -842,10 +885,12 @@ private:
                                   && *gimbal_control_enable_ && *flat_drive_active_;
                 chassis_board_->command_update(enabled);
                 if (pitch_board_)
-                    pitch_board_->command_update(enabled);
+                    pitch_board_->command_update(enabled, *gimbal_feedback_fresh_);
             })};
     std::unique_ptr<device::RemoteControl> remote_control_;
     InputInterface<bool> gimbal_control_enable_, flat_drive_active_, gimbal_remote_fresh_;
+    OutputInterface<rmcs_description::Tf> gimbal_tf_;
+    OutputInterface<bool> gimbal_feedback_fresh_;
     std::unique_ptr<PitchBoard> pitch_board_;
     std::unique_ptr<ChassisBoard> chassis_board_;
 };
