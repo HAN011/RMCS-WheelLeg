@@ -11,6 +11,7 @@ wheel_leg:
     ethercat_interface_bottom_board: "en[op]*"
     alternating_disabled_probe: true
     receive_only: false
+    poll_heading_encoder: true
     require_dm_arming_ack: true
     yaw_motor_zero_point: 58379
     motor_feedback_timeout_ms: 20.0
@@ -34,6 +35,13 @@ value_collector:
       - /wheel_leg/control_ready
       - /wheel_leg/control_ready_blockers
       - /wheel_leg/dr16_fresh
+      - /gimbal/yaw/angle
+      - /gimbal/yaw/raw_angle
+      - /wheel_leg/heading/request_sequence
+      - /wheel_leg/heading/can3_sequence
+      - /wheel_leg/heading/id_sequence
+      - /wheel_leg/heading/feedback_sequence
+      - /wheel_leg/heading/feedback_steady_ns
       - /wheel_leg/imu/sequence
       - /wheel_leg/imu/last_steady_ns
       - /wheel_leg/imu/filtered_sequence

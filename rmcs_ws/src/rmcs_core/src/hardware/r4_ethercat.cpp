@@ -65,6 +65,7 @@ private:
             R4Ethercat& wheel_leg, rmcs_executor::Component& command, std::string_view interface)
             : receive_only_(wheel_leg.get_parameter_or<bool>("receive_only", true))
             , alternating_probe_(wheel_leg.get_parameter_or<bool>("alternating_disabled_probe", false))
+            , poll_heading_(wheel_leg.get_parameter_or<bool>("poll_heading_encoder", false))
             , leg_divider_(wheel_leg.get_parameter_or<int>("leg_command_divider", 1))
             , interface_(resolve_ethercat_interface(interface))
             , logger_(wheel_leg.get_logger())
@@ -157,6 +158,13 @@ private:
                                                     "left_wheel",      "right_wheel"};
             for (std::size_t i = 0; i < joints.size(); ++i)
                 motor_feedback_[i].bind(wheel_leg, "/wheel_leg/" + joints[i] + "/feedback_");
+            heading_feedback_.bind(wheel_leg, "/wheel_leg/heading/feedback_");
+            wheel_leg.register_output(
+                "/wheel_leg/heading/request_sequence", heading_requests_, std::uint64_t{0});
+            wheel_leg.register_output(
+                "/wheel_leg/heading/can3_sequence", can3_frames_, std::uint64_t{0});
+            wheel_leg.register_output(
+                "/wheel_leg/heading/id_sequence", heading_frames_, std::uint64_t{0});
             gyro_feedback_.bind(wheel_leg, "/wheel_leg/imu/", "last_steady_ns");
             filtered_feedback_.bind(wheel_leg, "/wheel_leg/imu/filtered_");
             accel_feedback_.bind(wheel_leg, "/wheel_leg/imu/acceleration_");
@@ -202,6 +210,10 @@ private:
             chassis_left_knee_motor_.update_status();
             chassis_right_knee_motor_.update_status();
 
+            *heading_requests_ = heading_request_count_;
+            *can3_frames_ = can3_count_.load(std::memory_order_relaxed);
+            *heading_frames_ = heading_count_.load(std::memory_order_relaxed);
+            heading_feedback_.publish(*connected_);
             heading_.update_status();
             // RemoteControl disables the timeout of a lone DR16; re-enable it before each update
             // so a lost remote still resets the chassis.
@@ -279,6 +291,7 @@ private:
                             leg.bus, {.can_id = leg.motor.send_id(),
                                       .can_data = leg.motor.generate_command().as_bytes()});
                 }
+                request_heading(builder);
             }
             if (send_legs) {
                 ++leg_tx_count_;
@@ -289,6 +302,17 @@ private:
         }
 
     private:
+        // Status read only. Never use a drive command to obtain an encoder sample.
+        void request_heading(auto& builder) {
+            if (!poll_heading_)
+                return;
+            builder.can_transmit(
+                Spec::kCans.kCan3,
+                {.can_id = kHeadingId,
+                 .can_data = device::LkMotor::generate_status_request().as_bytes()});
+            ++heading_request_count_;
+        }
+
         // Dedicated transport test: never read effort commands or arm a motor.
         void send_disabled_probe() {
             const bool left = (leg_tx_count_ % 2) == 0;
@@ -304,6 +328,8 @@ private:
                             leg.bus, {.can_id = leg.motor.send_id(),
                                       .can_data = leg.motor.generate_disable_command().as_bytes()});
                 }
+                if (!left)
+                    request_heading(builder);
             }
             // Host submission time, not a board or CAN timestamp.
             (left ? left_sent_ : right_sent_) = steady_ns();
@@ -384,7 +410,7 @@ private:
                         gyro_feedback_.invalidate();
                         filtered_feedback_.invalidate();
                         accel_feedback_.invalidate();
-                        heading_ns_.store(0, std::memory_order_release);
+                        heading_feedback_.invalidate();
                         remote_received_.store(false, std::memory_order_release);
                         open_board();
                         reconnects_.fetch_add(1, std::memory_order_relaxed);
@@ -402,11 +428,10 @@ private:
 
         void update_control_ready() {
             constexpr std::uint64_t kImuTimeout = 20'000'000;
-            const auto heading_ns = heading_ns_.load(std::memory_order_acquire);
             const auto now = steady_ns();
             // Preserve the baseline blocker mask and reserve new bits for transport and heading.
             int blockers = *connected_ ? 0 : (1 << 11);
-            if (!feedback_fresh(now, heading_ns, motor_feedback_timeout_ns_))
+            if (!feedback_fresh(now, *heading_feedback_.timestamp, motor_feedback_timeout_ns_))
                 blockers |= 1 << 12;
             if (receive_only_ || alternating_probe_)
                 blockers |= 1 << 13;
@@ -439,6 +464,11 @@ private:
         }
 
         void can_receive_callback(const Spec::Can& can, const View::Can& data) override {
+            if (can == Spec::kCans.kCan3) {
+                can3_count_.fetch_add(1, std::memory_order_relaxed);
+                if (!data.is_extended_can_id && data.can_id == kHeadingId)
+                    heading_count_.fetch_add(1, std::memory_order_relaxed);
+            }
             if (data.is_extended_can_id || data.is_remote_transmission) [[unlikely]]
                 return;
             if (data.can_data.size() != 8)
@@ -458,12 +488,12 @@ private:
                     }
                 }
             } else if (can == Spec::kCans.kCan3) {
-                if (can_id == 0x141) {
-                    // Passive heading reference only. Ignore frames without encoder data.
+                if (can_id == kHeadingId) {
+                    // Only a frame with an encoder field can refresh the heading.
                     const auto kind = std::to_integer<unsigned>(data.can_data[0]);
                     if (kind == 0x9C || (kind >= 0xA0 && kind <= 0xA8)) {
                         heading_.store_status(data.can_data);
-                        heading_ns_.store(steady_ns(), std::memory_order_release);
+                        heading_feedback_.record();
                     }
                 }
             }
@@ -556,6 +586,7 @@ private:
 
         const bool receive_only_;
         const bool alternating_probe_;
+        const bool poll_heading_;
         InputInterface<double> probe_rate_;
         OutputInterface<std::uint64_t> left_tx_ns_, right_tx_ns_;
         std::uint64_t left_sent_ = 0, right_sent_ = 0;
@@ -564,7 +595,11 @@ private:
         unsigned last_enabled_mask_ = 0;
         const std::string interface_;
         rclcpp::Logger logger_;
-        std::atomic<std::uint64_t> heading_ns_{0};
+        static constexpr unsigned kHeadingId = 0x141;
+        Feedback heading_feedback_;
+        OutputInterface<std::uint64_t> heading_requests_, can3_frames_, heading_frames_;
+        std::uint64_t heading_request_count_ = 0;
+        std::atomic<std::uint64_t> can3_count_{0}, heading_count_{0};
         device::DjiMotor chassis_left_wheel_motor_, chassis_right_wheel_motor_;
         device::DmMotor chassis_left_hip_motor_, chassis_right_hip_motor_;
         device::DmMotor chassis_left_knee_motor_, chassis_right_knee_motor_;

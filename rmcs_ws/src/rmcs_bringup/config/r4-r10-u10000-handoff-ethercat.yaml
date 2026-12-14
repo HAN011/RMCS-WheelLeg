@@ -22,6 +22,7 @@ wheel_leg:
     chassis_imu_gyro_bias_rad_per_sec: [0.0, 0.0, 0.0]
     # Wheels every tick. Send all four legs together every 1 or 2 ticks.
     receive_only: false
+    poll_heading_encoder: true
     leg_command_divider: 1
     yaw_motor_zero_point: 58379
     dm_arming_timeout_ms: 100.0
@@ -147,6 +148,12 @@ value_collector:
     signals:
       - /predefined/update_count
       - /gimbal/yaw/angle
+      - /gimbal/yaw/raw_angle
+      - /wheel_leg/heading/request_sequence
+      - /wheel_leg/heading/can3_sequence
+      - /wheel_leg/heading/id_sequence
+      - /wheel_leg/heading/feedback_sequence
+      - /wheel_leg/heading/feedback_steady_ns
       - /r4_classical/flat/state
       - /r4_classical/flat/drive_active
       - /r4_classical/flat/engage

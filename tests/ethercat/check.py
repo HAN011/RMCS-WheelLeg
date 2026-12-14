@@ -10,7 +10,7 @@ def check(mode):
     passive = mode == "passive"
     log = Path(mode + ".log").read_text()
     assert "Synthetic retry" in log and log.count("OfflineBoard opened") >= 2
-    assert "resolved 76 of 76 signals" in log
+    assert "resolved 82 of 82 signals" in log
     legs = ["left_hip_joint", "left_knee_joint", "right_hip_joint", "right_knee_joint"]
     motors = legs + ["left_wheel", "right_wheel"]
     with open(mode + ".csv") as stream:
@@ -30,6 +30,7 @@ def check(mode):
         link = value("ethercat/connected")
         mask = value("control_ready_blockers")
         masks.add(mask)
+        assert value("heading/request_sequence") == tx
         assert value("ethercat/tx_sequence") == tx
         assert value("ethercat/leg_tx_sequence") == leg_tx
         assert not any(value(k) for k in ["control_ready", "dm_control_ready", "rl/action_applied"])
@@ -40,6 +41,7 @@ def check(mode):
             assert math.isnan(torque) if name in legs else torque == 0
         if not link:
             assert mask & (1 << 11)
+            assert mask & (1 << 12) and not value("heading/feedback_steady_ns")
             assert all(value(name + "/feedback_steady_ns") == 0 for name in motors)
             assert not value("feedback_available") and not value("feedback_fresh")
             last_link = False
@@ -50,6 +52,15 @@ def check(mode):
         last_link = True
         tick += 1
         acc += 1
+        replies = acc if passive else tx
+        accepted = value("heading/feedback_sequence")
+        assert value("heading/can3_sequence") == replies * 3 + accepted
+        assert value("heading/id_sequence") == replies * 2 + accepted
+        if tick == 1 and not passive:
+            assert mask & (1 << 12) and not value("heading/feedback_steady_ns")
+        else:
+            assert int(row["/gimbal/yaw/raw_angle"]) == 0x1234
+            assert math.isclose(float(row["/gimbal/yaw/angle"]), ((0x1234 - 58379) % 65536) * math.tau / 65536)
         assert value("imu/acceleration_sequence") == acc
         assert value("imu/sequence") == 2 * acc + sessions
         assert value("imu/filtered_sequence") == 2 * acc

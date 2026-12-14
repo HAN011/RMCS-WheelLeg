@@ -35,11 +35,24 @@ struct OfflineBoard {
     struct Builder {
         OfflineBoard& board;
         unsigned frames = 0;
+        bool polled = false;
 
         void can_transmit(const Spec::Can& bus, const View::Can& data) {
             const auto& can = Spec::kCans;
             if (data.can_data.size() != 8 || data.is_extended_can_id || data.is_remote_transmission)
                 std::abort();
+            if (polled)
+                std::abort();
+            if (bus == can.kCan3) {
+                if (data.can_id != 0x141 || data.can_data[0] != std::byte{0x9c})
+                    std::abort();
+                for (auto byte : data.can_data.subspan(1))
+                    if (byte != std::byte{0})
+                        std::abort();
+                polled = true;
+                board.heading_reply();
+                return;
+            }
             unsigned n = frames++;
             if (board.alternate) {
                 if (slots % 2)
@@ -78,7 +91,7 @@ struct OfflineBoard {
         ~Builder() {
             const unsigned expected = board.alternate ? (slots % 2 == 0 ? 3U : 2U)
                                       : board.half_rate && board.tick % 2 == 0 ? 1U : 5U;
-            if (frames != expected)
+            if (frames != expected || polled != (!board.alternate || slots % 2 == 1))
                 std::abort();
             ++slots;
             ++board.batches;
@@ -89,6 +102,21 @@ struct OfflineBoard {
         if (passive || tick == 0 || tick >= 900 || batches + 1 != tick)
             std::abort();
         return Builder{*this};
+    }
+
+    void heading_reply() {
+        const auto& bus = Spec::kCans.kCan3;
+        std::array<std::byte, 8> bytes{std::byte{0x9c}};
+        cb.can_receive_callback(bus, {.can_id = 0x142, .can_data = bytes});
+        cb.can_receive_callback(bus, {.can_id = 0x141, .can_data = std::span{bytes}.first<7>()});
+        bytes[0] = std::byte{0x9a};
+        cb.can_receive_callback(bus, {.can_id = 0x141, .can_data = bytes});
+        if (tick >= 600 && tick < 660)
+            return;
+        bytes[0] = std::byte{0x9c};
+        bytes[6] = std::byte{0x34};
+        bytes[7] = std::byte{0x12};
+        cb.can_receive_callback(bus, {.can_id = 0x141, .can_data = bytes});
     }
 
     bool connected() {
@@ -107,9 +135,8 @@ struct OfflineBoard {
         cb.can_receive_callback(can.kCan0, {.can_id = 0x201, .can_data = bytes});
         if (tick < 500 || tick >= 560)
             cb.can_receive_callback(can.kCan0, {.can_id = 0x202, .can_data = bytes});
-        bytes[0] = std::byte{0x9c};
-        if (tick < 600 || tick >= 660)
-            cb.can_receive_callback(can.kCan3, {.can_id = 0x141, .can_data = bytes});
+        if (passive)
+            heading_reply();  // A separate broadcaster in the receive-only test.
         if (tick == 1)
             cb.gyroscope_receive_callback({1, 2, 3, 0}); // No board timebase yet.
         cb.accelerometer_receive_callback({0, 0, -5461, tick * 4000});

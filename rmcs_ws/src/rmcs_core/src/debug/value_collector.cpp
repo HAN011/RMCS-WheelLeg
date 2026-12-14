@@ -224,6 +224,9 @@ private:
         if (register_typed<std::uint32_t>(
                 name, type, {name}, [](std::ostream& os, std::uint32_t v) { os << "," << v; }))
             return true;
+        if (register_typed<std::int64_t>(
+                name, type, {name}, [](std::ostream& os, std::int64_t v) { os << "," << v; }))
+            return true;
         if (register_typed<std::uint64_t>(
                 name, type, {name}, [](std::ostream& os, std::uint64_t v) { os << "," << v; }))
             return true;
